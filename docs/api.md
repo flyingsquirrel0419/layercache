@@ -948,9 +948,11 @@ A stale-while-revalidate read can still return the old value before the
 background fetch finishes. Once that fetch invalidates the key, later reads
 miss. As with the fetcher itself, a deduplicated fetch uses the policy from
 the operation that runs it. Eviction is skipped if any populated layer no longer
-matches the stored entry seen by the fetcher. Layers with different stored metadata
-may therefore retain the entry even if their decoded values match. Redis verifies
-and deletes the sampled bytes atomically; explicitly local layers use the local write queue. An unavailable layer or a
+belongs to the write seen by the fetcher. Different layer TTLs are supported
+for entries written with a shared write identity. Older entries without an
+identity must match exactly, so eviction may be skipped until those entries
+are rewritten. Redis verifies and deletes the sampled bytes atomically;
+explicitly local layers use the local write queue. An unavailable layer or a
 shared backend without conditional deletion, such as Memcached, prevents full invalidation;
 the caller still gets the original error. There is no transaction spanning
 multiple cache backends.

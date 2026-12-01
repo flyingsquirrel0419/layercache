@@ -776,11 +776,11 @@ export class CacheStackReader {
       )
       // The bytes in a compare-and-delete may already be from a replacement
       // inserted after the original read. Do not evict or publish a delete
-      // unless every nonempty layer still matches the entry seen by the fetcher.
+      // unless every nonempty layer still belongs to the write seen by the fetcher.
       if (
-        snapshot.locals.some(({ stored }) => stored !== null && !sameStoredEntry(observed, stored)) ||
+        snapshot.locals.some(({ stored }) => stored !== null && !sameLogicalWrite(observed, stored)) ||
         snapshot.shared.some(
-          ({ existed, stored }) => existed && (stored === null || !sameStoredEntry(observed, stored))
+          ({ existed, stored }) => existed && (stored === null || !sameLogicalWrite(observed, stored))
         )
       )
         return undefined
@@ -1004,6 +1004,22 @@ export class CacheStackReader {
   private isNegativeStoredValue(stored: unknown): boolean {
     return isStoredValueEnvelope(stored) && stored.kind === 'empty'
   }
+}
+
+function sameLogicalWrite(previous: unknown, current: unknown): boolean {
+  const before = isStoredValueEnvelope(previous) ? previous : undefined
+  const after = isStoredValueEnvelope(current) ? current : undefined
+  if (before?.writeId !== undefined || after?.writeId !== undefined) {
+    return (
+      typeof before?.writeId === 'string' &&
+      before.writeId.length > 0 &&
+      before.writeId === after?.writeId &&
+      before.kind === after?.kind
+    )
+  }
+  // Legacy values have no write identity. Require an exact match rather
+  // than infer that equal user payloads came from the same write.
+  return sameStoredEntry(previous, current)
 }
 
 function sameStoredEntry(previous: unknown, current: unknown): boolean {

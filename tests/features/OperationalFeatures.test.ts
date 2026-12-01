@@ -567,6 +567,82 @@ describe('operational features', () => {
     }
   })
 
+  it.each(['set', 'mset'] as const)('evicts one %s entry from both layers despite different TTLs', async (method) => {
+    const memory = new MemoryLayer()
+    const shared = new RedisLayer({ client: createEvictionTestRedis(), prefix: `cache:eviction-ttl:${method}:` })
+    const cache = new CacheStack([memory, shared])
+    const originError = new Error('410: gone')
+    const clock = vi.spyOn(Date, 'now')
+    const now = Date.now()
+    const options = { ttl: { memory: 1_000, redis: 2_000 }, staleIfError: 60_000 }
+    try {
+      clock.mockReturnValue(now)
+      if (method === 'set') {
+        await cache.set('item', 'old', options)
+      } else {
+        await cache.mset([{ key: 'item', value: 'old', options }])
+      }
+      expect(await memory.getEntry('item')).not.toEqual(await shared.getEntry('item'))
+      clock.mockReturnValue(now + 2_001)
+      const fetcher = vi.fn(async () => {
+        throw originError
+      })
+      await expect(cache.get('item', fetcher, { evictOnError: () => true })).rejects.toBe(originError)
+      expect(fetcher).toHaveBeenCalledWith(expect.objectContaining({ currentValue: 'old' }))
+      await expect(memory.getEntry('item')).resolves.toBeNull()
+      await expect(shared.getEntry('item')).resolves.toBeNull()
+    } finally {
+      clock.mockRestore()
+      await cache.disconnect()
+    }
+  })
+
+  it('keeps a concurrent write with the same payload and deadlines', async () => {
+    const memory = new MemoryLayer()
+    const shared = new RedisLayer({ client: createEvictionTestRedis(), prefix: 'cache:eviction-same-payload:' })
+    const cache = new CacheStack([memory, shared])
+    const writer = new CacheStack([shared])
+    const capture = shared[captureConditionalDelete].bind(shared)
+    const originError = new Error('410: gone')
+    const clock = vi.spyOn(Date, 'now')
+    const now = Date.now()
+    const options = { ttl: { memory: 1_000, redis: 2_000 }, staleIfError: 60_000 }
+    try {
+      clock.mockReturnValue(now)
+      await cache.set('item', 'value', options)
+      const previous = await shared.getEntry<Record<string, unknown>>('item')
+      clock.mockReturnValue(now + 2_001)
+      vi.spyOn(shared, captureConditionalDelete).mockImplementationOnce(async (key) => {
+        // Simulate a peer whose clock gives its replacement the same deadlines.
+        clock.mockReturnValue(now)
+        try {
+          await writer.set(key, 'value', options)
+        } finally {
+          clock.mockReturnValue(now + 2_001)
+        }
+        return capture(key)
+      })
+      await expect(
+        cache.get(
+          'item',
+          async () => {
+            throw originError
+          },
+          { evictOnError: () => true }
+        )
+      ).rejects.toBe(originError)
+      const current = await shared.getEntry<Record<string, unknown>>('item')
+      expect(previous?.writeId).toEqual(expect.any(String))
+      expect(current?.writeId).toEqual(expect.any(String))
+      expect(current?.writeId).not.toBe(previous?.writeId)
+      expect({ ...current, writeId: undefined }).toEqual({ ...previous, writeId: undefined })
+    } finally {
+      clock.mockRestore()
+      await cache.disconnect()
+      await writer.disconnect()
+    }
+  })
+
   it.each([
     [false, 'replacement'],
     [true, 'replacement'],

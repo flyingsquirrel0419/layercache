@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Respect Redis-backed failure cooldowns when the client returns integer replies as strings. (#115)
-- Preserve a replacement written between a stale read and the eviction snapshot; keep returning the original fetch error. (#116)
+- Preserve a replacement written between a stale read and the eviction snapshot; keep returning the original fetch error. Entries from the same write can be evicted across layers with different TTLs. (#116)
 - Stop renewing a Redis lock at the configured maximum hold. Lease-protected fetch results write through instead of using write-behind, and skip starting queued writes after ownership is lost. Previously dispatched writes are not atomically fenced. (#118)
 - Recheck the cache after initially acquiring or reacquiring a distributed lock. A previous owner that filled the cache in that window no longer causes another origin fetch. Only the lock winner performs the additional read pass. (#119)
 

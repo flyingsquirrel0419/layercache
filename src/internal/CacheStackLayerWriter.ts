@@ -1,4 +1,5 @@
 import type { CacheLayer, CacheLayerSetManyEntry, CacheWriteOptions, LayerTtlMap } from '../types'
+import { createInstanceId } from './CacheKeySerialization'
 import type { CacheStackMaintenance } from './CacheStackMaintenance'
 import { createStoredValueEnvelope, remainingStoredTtlMs } from './StoredValue'
 
@@ -54,6 +55,7 @@ export class CacheStackLayerWriter {
     fence?: CacheWriteFence
   ): Promise<boolean> {
     const now = Date.now()
+    const writeId = createInstanceId()
     const clearEpoch = fence?.clearEpoch ?? this.options.maintenance.currentClearEpoch()
     const keyEpoch = fence?.keyEpoch ?? this.options.maintenance.currentKeyEpoch(key)
     const canStart = fence?.canStart
@@ -71,7 +73,7 @@ export class CacheStackLayerWriter {
           return
         }
 
-        const entry = this.buildLayerSetEntry(layer, key, kind, value, writeOptions, now)
+        const entry = this.buildLayerSetEntry(layer, key, kind, value, writeOptions, now, writeId)
         if (canStart?.() === false) return
         try {
           await layer.set(entry.key, entry.value, entry.ttl)
@@ -134,12 +136,13 @@ export class CacheStackLayerWriter {
     const deferredOperations: Array<() => Promise<void>> = []
 
     for (const entry of entries) {
+      const writeId = createInstanceId()
       for (const layer of this.options.layers) {
         if (this.options.shouldSkipLayer(layer)) {
           continue
         }
 
-        const layerEntry = this.buildLayerSetEntry(layer, entry.key, 'value', entry.value, entry.options, now)
+        const layerEntry = this.buildLayerSetEntry(layer, entry.key, 'value', entry.value, entry.options, now, writeId)
         const bucket = entriesByLayer.get(layer) ?? []
         bucket.push(layerEntry)
         entriesByLayer.set(layer, bucket)
@@ -241,7 +244,8 @@ export class CacheStackLayerWriter {
     kind: CacheWriteKind,
     value: unknown,
     writeOptions: CacheWriteOptions | undefined,
-    now: number
+    now: number,
+    writeId: string
   ): CacheLayerSetManyEntry {
     const freshTtl = this.options.resolveFreshTtl(key, layer.name, kind, writeOptions, layer.defaultTtl, value)
     const staleWhileRevalidate = this.options.resolveLayerMs(
@@ -257,6 +261,7 @@ export class CacheStackLayerWriter {
     const payload = createStoredValueEnvelope({
       kind,
       value,
+      writeId,
       freshTtlMs: freshTtl,
       staleWhileRevalidateMs: staleWhileRevalidate,
       staleIfErrorMs: staleIfError,
