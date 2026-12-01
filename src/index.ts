@@ -37,6 +37,7 @@ export {
   type CacheContextOptionsContext,
   type CacheEntryWriteKind,
   type CacheEntryWriteOptions,
+  type CacheDeleteOptions,
   type CacheExpireOptions,
   type CacheLayerEntryMutation,
   type CacheEntryResult,

@@ -4,7 +4,7 @@ import type { CacheFailureBackoffStore, CacheLogger } from '../types'
 export class FailureBackoff {
   constructor(
     private readonly store: CacheFailureBackoffStore,
-    private readonly durationMs: number,
+    readonly durationMs: number | undefined,
     private readonly logger: CacheLogger
   ) {}
 
@@ -23,8 +23,8 @@ export class FailureBackoff {
     return attempt?.token
   }
 
-  async record(key: string, token: string): Promise<void> {
-    await this.tryStore(key, 'record', () => this.store.recordFailure(key, token, this.durationMs))
+  async record(key: string, token: string, durationMs: number): Promise<void> {
+    await this.tryStore(key, 'record', () => this.store.recordFailure(key, token, durationMs))
   }
 
   async clear(key: string): Promise<void> {

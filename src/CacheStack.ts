@@ -57,6 +57,7 @@ import {
   type CacheAdaptiveTtlOptions,
   type CacheCircuitBreakerOptions,
   type CacheContextOptionsContext,
+  type CacheDeleteOptions,
   type CacheEntryResult,
   type CacheEntryWriteKind,
   type CacheEntryWriteOptions,
@@ -221,7 +222,7 @@ export class CacheStack extends EventEmitter {
         this.logger.warn?.('single-flight-wait-timeout-not-longer-than-lease', { waitTimeoutMs, leaseMs })
       }
     }
-    if (options.failureBackoff !== undefined && options.failureBackoffStore) {
+    if (options.failureBackoffStore) {
       this.failureBackoff = new FailureBackoff(options.failureBackoffStore, options.failureBackoff, this.logger)
     }
     this.tagIndex = options.tagIndex ?? new TagIndex()
@@ -525,11 +526,11 @@ export class CacheStack extends EventEmitter {
   /**
    * Deletes the key from all layers and publishes an invalidation message.
    */
-  async delete(key: string): Promise<void> {
+  async delete(key: string, options?: CacheDeleteOptions): Promise<void> {
     await this.observeOperation('layercache.delete', { 'layercache.key': String(key ?? '') }, async () => {
       const normalizedKey = this.qualifyKey(validateCacheKey(key))
       await this.awaitStartup('delete')
-      await this.deletePreparedKey(normalizedKey)
+      await this.deletePreparedKey(normalizedKey, this.layers, options?.resetFailureBackoff === true)
     })
   }
 
@@ -571,8 +572,8 @@ export class CacheStack extends EventEmitter {
   /**
    * Alias for `delete(key)` that matches the `invalidateBy*` API family.
    */
-  async invalidateByKey(key: string): Promise<void> {
-    await this.delete(key)
+  async invalidateByKey(key: string, options?: CacheDeleteOptions): Promise<void> {
+    await this.delete(key, options)
   }
 
   /**
@@ -1375,8 +1376,9 @@ export class CacheStack extends EventEmitter {
     return prototype === Object.prototype || prototype === null
   }
 
-  private async deletePreparedKey(key: string, layers = this.layers): Promise<void> {
+  private async deletePreparedKey(key: string, layers = this.layers, resetFailureBackoff = false): Promise<void> {
     await this.deleteKeys([key], layers)
+    if (resetFailureBackoff) await this.failureBackoff?.clear(key)
     await this.publishInvalidation({
       scope: 'key',
       keys: [key],
@@ -1679,15 +1681,7 @@ export class CacheStack extends EventEmitter {
       throw new Error('singleFlightCoordinator requires stampedePrevention to remain enabled.')
     }
 
-    if (this.options.failureBackoff !== undefined) {
-      const duration = this.options.failureBackoff
-      if (!Number.isSafeInteger(duration) || duration <= 0 || duration > 2_147_483_647) {
-        throw new RangeError('failureBackoff must be a positive integer no larger than 2147483647.')
-      }
-      if (!this.options.failureBackoffStore) {
-        throw new Error('failureBackoff requires a failureBackoffStore.')
-      }
-    }
+    this.validateFailureBackoff(this.options.failureBackoff)
 
     validateLayerNumberOption('negativeTtl', this.options.negativeTtl)
     validateLayerNumberOption('staleWhileRevalidate', this.options.staleWhileRevalidate)
@@ -1732,8 +1726,19 @@ export class CacheStack extends EventEmitter {
     }
   }
 
+  private validateFailureBackoff(duration: number | undefined): void {
+    if (duration === undefined) return
+    if (!Number.isSafeInteger(duration) || duration <= 0 || duration > 2_147_483_647) {
+      throw new RangeError('failureBackoff must be a positive integer no larger than 2147483647.')
+    }
+    if (!this.options.failureBackoffStore) {
+      throw new Error('failureBackoff requires a failureBackoffStore.')
+    }
+  }
+
   private validateGetOptions(options: CacheGetOptions | undefined): void {
     this.validateWriteOptions(options)
+    this.validateFailureBackoff(options?.failureBackoff)
     if (options?.evictOnError !== undefined && typeof options.evictOnError !== 'function') {
       throw new Error('options.evictOnError must be a function.')
     }

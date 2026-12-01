@@ -120,12 +120,20 @@ export interface CacheWriteOptions extends CacheEntryWriteOptions {
 
 /** Options accepted by read-through `get()` operations. */
 export interface CacheGetOptions extends CacheWriteOptions {
+  /** Override the stack's fetch-failure cooldown in milliseconds; requires its shared backoff store. */
+  failureBackoff?: number
   /**
    * Return true for fetcher errors that make a cached value unusable (for
    * example, a 404). Evicts the entry and rejects instead of serving stale.
    * Also applies to background refreshes.
    */
   evictOnError?: (error: unknown) => boolean
+}
+
+/** Options for exact-key deletion or invalidation. */
+export interface CacheDeleteOptions {
+  /** Clear the failure cooldown and invalidate older attempts for this key. Defaults to false. */
+  resetFailureBackoff?: boolean
 }
 
 /** Metadata passed to a read-through fetcher. */
@@ -417,7 +425,7 @@ export interface CacheFailureBackoffStore {
   beginAttempt(key: string): Promise<CacheFailureBackoffAttempt>
   /** Start a cooldown only if token is still the current generation. */
   recordFailure(key: string, token: string, durationMs: number): Promise<void>
-  /** Invalidate current attempts and drop any cooldown after a successful write. */
+  /** Invalidate current attempts and drop any cooldown after a successful write or explicit reset. */
   clear(key: string): Promise<void>
 }
 

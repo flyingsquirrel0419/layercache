@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Support `ioredis.Cluster` in `RedisLayer` for sharded data, cross-slot batches, and maintenance across primary nodes. Pub/sub invalidation, generation storage, single-flight, and the shared backoff store can use a Cluster client; `RedisTagIndex` still needs a separate standalone or Sentinel-backed client. (#113)
 - Pass an `AbortSignal` to read-through fetchers for timeouts, shutdown, and loss of a confirmed Redis lease. A fetcher must honor the signal to stop upstream work; cancelled results are not cached. (#114)
 - Share per-key fetch failure cooldowns across instances with `failureBackoff` and `RedisFailureBackoffStore`. Cooldown does not extend stale windows. (#115)
+- Allow per-call `failureBackoff` durations and explicit exact-key resets via `delete` or `invalidateByKey`. Errors matched by `evictOnError` do not start cooldowns, and stale refreshes check for cooldown before taking a distributed lock. (#115, #116)
 - Add `evictOnError` to avoid serving stale for selected fetcher errors. Eviction checks for replacement entries and supports Redis and process-local layers. Shared backends without conditional deletion, including Memcached, do not get the same guarantee. (#116)
 - Add a conditional `expireByKey` overload and optional hard expiry. Memory and Redis compare the observed entry before changing it; the operation is per layer and does not broadcast an unconditional eviction. (#117)
 

@@ -7,6 +7,7 @@ import {
   createEmptyNamespaceMetrics
 } from './internal/CacheNamespaceMetrics'
 import type {
+  CacheDeleteOptions,
   CacheEntryResult,
   CacheExpireOptions,
   CacheFetcher,
@@ -104,8 +105,8 @@ export class CacheNamespace {
   /**
    * Deletes a namespaced key from all layers.
    */
-  async delete(key: string): Promise<void> {
-    await this.trackMetrics(() => this.cache.delete(this.qualify(key)))
+  async delete(key: string, options?: CacheDeleteOptions): Promise<void> {
+    await this.trackMetrics(() => this.cache.delete(this.qualify(key), options))
   }
 
   /**
@@ -118,8 +119,8 @@ export class CacheNamespace {
   /**
    * Alias for `delete(key)` scoped to this namespace.
    */
-  async invalidateByKey(key: string): Promise<void> {
-    await this.trackMetrics(() => this.cache.invalidateByKey(this.qualify(key)))
+  async invalidateByKey(key: string, options?: CacheDeleteOptions): Promise<void> {
+    await this.trackMetrics(() => this.cache.invalidateByKey(this.qualify(key), options))
   }
 
   /**

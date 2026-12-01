@@ -36,6 +36,170 @@ describe('shared per-key failure backoff', () => {
     expect(() => new CacheStack([new MemoryLayer()], { failureBackoff: 0.1 })).toThrow(/positive integer/)
   })
 
+  it('uses a per-call cooldown and a shared store without requiring a stack default', async () => {
+    const { cache, redis } = createCache('per-call')
+    await expect(cache.get('default', originFailure)).rejects.toThrow('origin unavailable')
+    await expect(cache.get('longer', originFailure, { failureBackoff: 30_000 })).rejects.toThrow('origin unavailable')
+    expect(await redis.pttl(redisKey('per-call', 'default'))).toBeLessThanOrEqual(2_000)
+    expect(await redis.pttl(redisKey('per-call', 'longer'))).toBeGreaterThan(2_000)
+
+    const { cache: optIn, redis: shared } = createCache('per-call-only', { failureBackoff: undefined })
+    const { cache: peer } = createCache('per-call-only')
+    await expect(optIn.get('default-off', originFailure)).rejects.toThrow('origin unavailable')
+    expect(await shared.get(redisKey('per-call-only', 'default-off'))).toBeNull()
+    await expect(optIn.get('explicit', originFailure, { failureBackoff: 5_000 })).rejects.toThrow('origin unavailable')
+    await expect(peer.get('explicit', async () => 'unexpected')).rejects.toBeInstanceOf(CacheFailureBackoffError)
+
+    const noStore = new CacheStack([new MemoryLayer()])
+    stacks.push(noStore)
+    const never = vi.fn(originFailure)
+    await expect(noStore.get('explicit', never, { failureBackoff: 2_000 })).rejects.toThrow(
+      /requires a failureBackoffStore/
+    )
+    await expect(cache.get('invalid', never, { failureBackoff: 0 })).rejects.toThrow(/positive integer/)
+    expect(never).not.toHaveBeenCalled()
+  })
+
+  it('resets a cooldown only on explicit exact-key deletion or invalidation', async () => {
+    const { cache: a } = createCache('delete-reset')
+    const { cache: b } = createCache('delete-reset', { failureBackoff: undefined })
+    const healthy = vi.fn(async () => 'fresh')
+    await expect(a.get('key', originFailure)).rejects.toThrow('origin unavailable')
+    await expect(a.get('other', originFailure)).rejects.toThrow('origin unavailable')
+    await b.delete('key')
+    await expect(a.get('key', healthy)).rejects.toBeInstanceOf(CacheFailureBackoffError)
+    await b.delete('key', { resetFailureBackoff: true })
+    await expect(a.get('key', healthy)).resolves.toBe('fresh')
+    await expect(a.get('other', healthy)).rejects.toBeInstanceOf(CacheFailureBackoffError)
+
+    const nsA = a.namespace('products')
+    const nsB = b.namespace('products')
+    await expect(nsA.get('key', originFailure)).rejects.toThrow('origin unavailable')
+    await nsB.invalidateByKey('key', { resetFailureBackoff: true })
+    await expect(nsA.get('key', healthy)).resolves.toBe('fresh')
+  })
+
+  it('fences a late failure from another stack after an explicit key reset', async () => {
+    const { cache: a, redis } = createCache('reset-fence')
+    const { cache: b } = createCache('reset-fence')
+    let fail!: (error: Error) => void
+    let signalStarted!: () => void
+    const started = new Promise<void>((resolve) => {
+      signalStarted = resolve
+    })
+    const attempted = expect(
+      a.get(
+        'key',
+        () =>
+          new Promise<string>((_, reject) => {
+            fail = reject
+            signalStarted()
+          })
+      )
+    ).rejects.toThrow('late origin failure')
+    await started
+    await b.invalidateByKey('key', { resetFailureBackoff: true })
+    fail(new Error('late origin failure'))
+    await attempted
+    expect(await redis.get(redisKey('reset-fence', 'key'))).toBeNull()
+    await expect(b.get('key', async () => 'recovered')).resolves.toBe('recovered')
+  })
+
+  it('does not start a cooldown for an evictOnError match during refresh or on a cold miss', async () => {
+    const redis = createTestRedis()
+    const cache = new CacheStack([new MemoryLayer()], {
+      staleIfError: 60_000,
+      failureBackoff: 2_000,
+      failureBackoffStore: new RedisFailureBackoffStore({ client: redis, prefix: 'permanent:backoff' })
+    })
+    stacks.push(cache)
+    const notFound = Object.assign(new Error('not found'), { status: 404 })
+    const unavailable = Object.assign(new Error('origin unavailable'), { status: 503 })
+    const fetch = vi.fn(async () => {
+      throw notFound
+    })
+    const evictOnError = vi.fn((error) => error === notFound)
+    await cache.set('removed', 'stale', { ttl: 60_000 })
+    await cache.expireByKey('removed')
+    await expect(cache.get('removed', fetch, { evictOnError })).rejects.toBe(notFound)
+    await expect(cache.get('removed')).resolves.toBeUndefined()
+    await expect(cache.get('removed', fetch, { evictOnError })).rejects.toBe(notFound)
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(evictOnError).toHaveBeenCalledTimes(2)
+    await expect(
+      cache.get(
+        'transient',
+        async () => {
+          throw unavailable
+        },
+        { evictOnError }
+      )
+    ).rejects.toBe(unavailable)
+    expect(await redis.get(redisKey('permanent', 'transient'))).toBe('cooldown')
+  })
+
+  it('checks stale cooldown before the distributed lock and resumes refreshing after it clears', async () => {
+    const prefix = 'swr-before-lock'
+    const { cache: a, redis } = createCache(prefix, { staleWhileRevalidate: 60_000 })
+    const shared = new RedisFailureBackoffStore({ client: redis, prefix: `${prefix}:backoff` })
+    const read = vi.spyOn(shared, 'retryAfterMs')
+    const begin = vi.spyOn(shared, 'beginAttempt')
+    const coordinator = new RedisSingleFlightCoordinator({ client: redis, prefix: `${prefix}:lock` })
+    const lock = vi.spyOn(coordinator, 'execute')
+    const { cache: b } = createCache(prefix, {
+      staleWhileRevalidate: 60_000,
+      failureBackoffStore: shared,
+      singleFlightCoordinator: coordinator
+    })
+    await a.set('key', 'stale', { ttl: 60_000 })
+    await a.expireByKey('key')
+    await expect(a.get('key', originFailure)).resolves.toBe('stale')
+    await vi.waitFor(async () => expect(await shared.retryAfterMs('key')).toBeGreaterThan(0))
+    read.mockClear()
+
+    const healthy = vi.fn(async () => 'fresh')
+    await expect(b.get('key', healthy, { ttl: 60_000 })).resolves.toBe('stale')
+    expect(read).toHaveBeenCalledOnce()
+    await expect(read.mock.results[0]?.value).resolves.toBeGreaterThan(0)
+    expect(lock).not.toHaveBeenCalled()
+    expect(begin).not.toHaveBeenCalled()
+    expect(healthy).not.toHaveBeenCalled()
+
+    await shared.clear('key')
+    await expect(b.get('key', healthy, { ttl: 60_000 })).resolves.toBe('stale')
+    await vi.waitFor(async () => expect(await b.get('key')).toBe('fresh'))
+    expect(lock).toHaveBeenCalledOnce()
+    expect(begin).toHaveBeenCalledOnce()
+    expect(healthy).toHaveBeenCalledOnce()
+  })
+
+  it('still checks atomically if cooldown starts after the stale refresh advisory read', async () => {
+    const prefix = 'swr-racing-cooldown'
+    const redis = createTestRedis()
+    const store = new RedisFailureBackoffStore({ client: redis, prefix: `${prefix}:backoff` })
+    const begin = vi.spyOn(store, 'beginAttempt')
+    const { cache } = createCache(prefix, {
+      failureBackoffStore: store,
+      staleWhileRevalidate: 60_000,
+      singleFlightCoordinator: {
+        execute: async (key, _options, worker) => {
+          const attempt = await store.beginAttempt(key)
+          if (!('token' in attempt)) throw new Error('Expected generation token')
+          await store.recordFailure(key, attempt.token, 30_000)
+          return worker()
+        }
+      }
+    })
+    await cache.set('key', 'stale', { ttl: 60_000 })
+    await cache.expireByKey('key')
+    const fetch = vi.fn(async () => 'fresh')
+    await expect(cache.get('key', fetch)).resolves.toBe('stale')
+    await vi.waitFor(() => expect(begin).toHaveBeenCalledTimes(2))
+    await expect(begin.mock.results[1]?.value).resolves.toEqual({ retryAfterMs: expect.any(Number) })
+    expect(fetch).not.toHaveBeenCalled()
+    expect(cache.getMetrics().refreshErrors).toBe(0)
+  })
+
   it('checks shared cooldown before entering a rate-limited fetch queue', async () => {
     const { cache } = createCache('rate-limited', { fetcherRateLimit: { maxConcurrent: 1 } })
     const origin = vi.fn(originFailure)

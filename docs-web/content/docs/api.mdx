@@ -216,9 +216,9 @@ await cache.set('user:123', user, { ttl: 120_000, tags: ['user'] })
 
 Concurrent multi-key write.
 
-#### `cache.delete(key): Promise<void>`
+#### `cache.delete(key, options?): Promise<void>`
 
-Delete one exact key from all layers.
+Delete one exact key from all layers. Pass `{ resetFailureBackoff: true }` to clear its shared cooldown and invalidate older fetch attempts.
 
 #### `cache.mdelete(keys): Promise<void>`
 
@@ -232,9 +232,9 @@ Delete all keys from all layers.
 
 ### Invalidation
 
-#### `cache.invalidateByKey(key): Promise<void>`
+#### `cache.invalidateByKey(key, options?): Promise<void>`
 
-Alias for `cache.delete(key)`. Use it when you want the `invalidateBy*` naming style for one exact key.
+Alias for `cache.delete(key, options)`. Accepts the same `CacheDeleteOptions` for one exact key.
 
 ```ts
 await cache.invalidateByKey('user:123') // deletes only user:123
@@ -789,6 +789,7 @@ await cache.get('user:1', fetchFromApi, {
 | `negativeTtl` | `number` | Short TTL for misses |
 | `staleWhileRevalidate` | `number \| LayerTtlMap` | Return stale and refresh in background |
 | `staleIfError` | `number \| LayerTtlMap` | Keep serving stale if refresh fails |
+| `failureBackoff` | `number` | Override the stack cooldown for this fetch; requires the stack’s `failureBackoffStore` |
 | `evictOnError` | `(error: unknown) => boolean` | Evict on selected fetcher errors instead of serving stale |
 | `ttlJitter` | `number \| LayerTtlMap` | +/- random jitter on expiry |
 | `slidingTtl` | `boolean` | Reset TTL on every read |
@@ -1019,15 +1020,33 @@ an eligible stale value without calling the origin or throw
 `CacheFailureBackoffError` (with `retryAfterMs`) on a cold miss. Fresh hits and
 reads without a fetcher are unchanged. The cooldown does not extend any stale
 window or store the origin error message. Successful read-through writes,
-`set()`, and `mset()` clear it; deletes and invalidations do not reset it.
+`set()`, and `mset()` clear it. Normal deletes, bulk deletes, tag invalidation,
+and pattern invalidation leave it intact. To retry an exact key immediately after
+fixing the origin, opt in when deleting or invalidating it:
+
+```ts
+await cache.invalidateByKey('catalog:42', { resetFailureBackoff: true })
+// cache.delete('catalog:42', { resetFailureBackoff: true }) does the same.
+await cache.get('catalog:42', loadProduct, { failureBackoff: 60_000 })
+```
+
+A per-call `failureBackoff` takes precedence over the stack default when that
+fetch starts a new cooldown. It does not shorten a cooldown already in the
+shared store. You can configure the store without a default to back off only on
+calls that provide a duration; calls without a duration do not consult it.
+An error matched by `evictOnError` does not start a cooldown. A stale background
+refresh checks for an active cooldown before taking a distributed lock, and an
+allowed attempt still checks it atomically before calling the origin.
+
 A Redis failure or command timeout (1 second by default) disables backoff for
 the affected operation rather than failing the cache read or write.
 
 Backoff is per key, not a process-wide circuit breaker. Use a distributed
 single-flight coordinator as well if concurrent first attempts must be
 deduplicated. Overlapping fetch attempts cannot put a key back into cooldown
-after a completed write; their generation token expires after five minutes by
-default. For fetchers that legitimately take longer, tune the store's
+after a completed write or explicit reset; the Redis store invalidates the
+prior generation atomically. Custom stores must implement the same atomic
+semantics. In-flight generation tokens expire after five minutes by default. For fetchers that legitimately take longer, tune the store's
 `attemptTtlMs` or leave the default to skip recording very late failures.
 
 ### Write Policies

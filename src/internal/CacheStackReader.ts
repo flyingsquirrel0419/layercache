@@ -405,6 +405,7 @@ export class CacheStackReader {
     },
     refreshController?: AbortController
   ): Promise<T | undefined> {
+    const backoffDuration = this.resolveFailureBackoffDuration(options)
     const clearEpoch = expectedClearEpoch ?? this.options.maintenance.currentClearEpoch()
     const keyEpoch = expectedKeyEpoch ?? this.options.maintenance.currentKeyEpoch(key)
     // Only the task chosen by the guard registers its controller. Other
@@ -469,7 +470,7 @@ export class CacheStackReader {
             signal.aborted ||
             error instanceof CacheFailureBackoffError ||
             error instanceof EvictingFetcherError ||
-            (this.options.failureBackoff && workerFailed && Object.is(error, workerError)) ||
+            (backoffDuration !== undefined && workerFailed && Object.is(error, workerError)) ||
             error instanceof SingleFlightLeaseLostError ||
             !this.options.isGracefulDegradationEnabled()
           ) {
@@ -519,6 +520,10 @@ export class CacheStackReader {
     }
   }
 
+  private resolveFailureBackoffDuration(options: CacheGetOptions | undefined): number | undefined {
+    return options?.failureBackoff ?? this.options.failureBackoff?.durationMs
+  }
+
   private async waitForFreshValue<T>(
     key: string,
     signal: AbortSignal,
@@ -543,7 +548,9 @@ export class CacheStackReader {
         this.options.metricsCollector.increment('hits')
         return hit.value
       }
-      if (this.options.failureBackoff) await this.options.failureBackoff.assertReady(key)
+      if (this.resolveFailureBackoffDuration(options) !== undefined) {
+        await this.options.failureBackoff?.assertReady(key)
+      }
       const remainingMs = operationDeadline - Date.now()
       if (remainingMs <= 0) {
         break
@@ -581,7 +588,8 @@ export class CacheStackReader {
     signal.throwIfAborted()
     const circuitBreakerOptions = options?.circuitBreaker ?? this.options.circuitBreaker
     const breakerKey = this.resolveCircuitBreakerKey(key, circuitBreakerOptions)
-    const failureBackoff = this.options.failureBackoff
+    const backoffDuration = this.resolveFailureBackoffDuration(options)
+    const failureBackoff = backoffDuration === undefined ? undefined : this.options.failureBackoff
     const rateLimit = options?.fetcherRateLimit ?? this.options.fetcherRateLimit
     if (failureBackoff && rateLimit) await failureBackoff.assertReady(key)
     this.options.circuitBreakerManager.assertClosed(breakerKey, circuitBreakerOptions)
@@ -621,6 +629,12 @@ export class CacheStackReader {
       if (!signal.aborted && lease?.isActive() !== false) this.options.circuitBreakerManager.recordSuccess(breakerKey)
       this.options.logger.debug?.('fetch', { key, durationMs: Date.now() - fetchStart })
     } catch (error) {
+      const evictsEntry =
+        !signal.aborted &&
+        lease?.isActive() !== false &&
+        fetcherFailed &&
+        evictionPredicate !== undefined &&
+        this.shouldEvictOnError(key, evictionPredicate, error)
       if (
         !signal.aborted &&
         lease?.isActive() !== false &&
@@ -628,21 +642,17 @@ export class CacheStackReader {
         !(error instanceof CacheFailureBackoffError)
       ) {
         if (
+          !evictsEntry &&
           failureBackoff &&
+          backoffDuration !== undefined &&
           backoffToken &&
           !this.options.maintenance.isWriteOutdated(key, expectedClearEpoch, expectedKeyEpoch)
         ) {
-          await failureBackoff.record(key, backoffToken)
+          await failureBackoff.record(key, backoffToken, backoffDuration)
         }
         this.options.recordCircuitFailure(key, breakerKey, circuitBreakerOptions, error)
       }
-      if (
-        !signal.aborted &&
-        lease?.isActive() !== false &&
-        fetcherFailed &&
-        evictionPredicate &&
-        this.shouldEvictOnError(key, evictionPredicate, error)
-      ) {
+      if (evictsEntry && !signal.aborted && lease?.isActive() !== false) {
         try {
           if (snapshot) {
             await this.evictUnchangedEntry(key, snapshot, expectedClearEpoch, expectedKeyEpoch)
@@ -837,8 +847,14 @@ export class CacheStackReader {
     const controller = new AbortController()
     let timeoutError: Error | undefined
     const refresh = (async () => {
-      this.options.metricsCollector.increment('refreshes')
       try {
+        if (this.resolveFailureBackoffDuration(options) !== undefined) {
+          // An advisory read avoids lock and layer round trips during cooldown.
+          // beginAttempt still checks atomically after acquiring the lock.
+          await this.options.failureBackoff?.assertReady(key)
+          controller.signal.throwIfAborted()
+        }
+        this.options.metricsCollector.increment('refreshes')
         await this.fetchWithGuards(key, fetcher, options, clearEpoch, keyEpoch, false, fetcherContext, controller)
       } catch (error) {
         if (
