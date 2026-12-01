@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto'
-import type Redis from 'ioredis'
+import type { Cluster, Redis } from 'ioredis'
 import type { CacheFailureBackoffAttempt, CacheFailureBackoffStore } from '../types'
 
 interface RedisFailureBackoffStoreOptions {
   /** Existing ioredis client; the store does not own or close it. */
-  client: Redis
+  client: Redis | Cluster
   /** Use a dedicated prefix, separate from cache data and unique per logical cache. */
   prefix?: string
   /** Lifetime of a generation token for in-flight attempts. Defaults to 300,000 ms. */
@@ -46,7 +46,7 @@ return 0
 
 /** Shares per-key fetch-failure cooldowns without rewriting cached payloads. */
 export class RedisFailureBackoffStore implements CacheFailureBackoffStore {
-  private readonly client: Redis
+  private readonly client: Redis | Cluster
   private readonly prefix: string
   private readonly attemptTtlMs: number
   private readonly commandTimeoutMs: number

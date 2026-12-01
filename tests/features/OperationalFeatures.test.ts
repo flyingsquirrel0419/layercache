@@ -470,6 +470,71 @@ describe('operational features', () => {
     }
   })
 
+  it('keeps stale data and reports the predicate failure when evictOnError throws', async () => {
+    const logger = { warn: vi.fn() }
+    const cache = new CacheStack([new MemoryLayer()], { logger })
+    const clock = vi.spyOn(Date, 'now')
+    const now = Date.now()
+    try {
+      clock.mockReturnValue(now)
+      await cache.set('item', 'old', { ttl: 1_000, staleIfError: 60_000 })
+      clock.mockReturnValue(now + 1_001)
+      await expect(
+        cache.get(
+          'item',
+          async () => {
+            throw new Error('origin')
+          },
+          {
+            evictOnError: () => {
+              throw new Error('predicate')
+            }
+          }
+        )
+      ).resolves.toBe('old')
+      expect(logger.warn).toHaveBeenCalledWith('evictOnError-error', { key: 'item', error: 'predicate' })
+      await expect(cache.get('item')).resolves.toBe('old')
+    } finally {
+      clock.mockRestore()
+      await cache.disconnect()
+    }
+  })
+
+  it('returns the original fetch error without deleting a value when eviction snapshot collection fails', async () => {
+    const layer = new MemoryLayer()
+    const logger = { warn: vi.fn() }
+    const cache = new CacheStack([layer], { logger })
+    const origin = new Error('origin')
+    const clock = vi.spyOn(Date, 'now')
+    const now = Date.now()
+    try {
+      clock.mockReturnValue(now)
+      await cache.set('item', 'old', { ttl: 1_000, staleIfError: 60_000 })
+      clock.mockReturnValue(now + 1_001)
+      const read = layer.getEntry.bind(layer)
+      const getEntry = vi.spyOn(layer, 'getEntry')
+      getEntry
+        .mockImplementationOnce(read)
+        .mockImplementationOnce(read)
+        .mockRejectedValueOnce(new Error('snapshot failed'))
+      await expect(
+        cache.get(
+          'item',
+          async () => {
+            throw origin
+          },
+          { evictOnError: () => true }
+        )
+      ).rejects.toBe(origin)
+      expect(logger.warn).toHaveBeenCalledWith('evictOnError-snapshot-error', { key: 'item', error: 'snapshot failed' })
+      getEntry.mockRestore()
+      await expect(cache.get('item')).resolves.toBe('old')
+    } finally {
+      clock.mockRestore()
+      await cache.disconnect()
+    }
+  })
+
   it('evicts after a matching background refresh error and misses on the next read', async () => {
     const layer = new MemoryLayer({ ttl: 60_000 })
     const cache = new CacheStack([layer])

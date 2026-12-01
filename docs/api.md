@@ -615,6 +615,66 @@ new RedisLayer({
 
 `commandTimeoutMs` applies a per-command timeout to Redis round-trips. When a Redis command exceeds this threshold, the layer surfaces an error so `CacheStack` can trigger graceful degradation instead of waiting on a slow dependency indefinitely.
 
+#### Redis Cluster
+
+Use one `RedisLayer` backed by an [ioredis Cluster client](https://github.com/redis/ioredis#cluster).
+Redis assigns each key to a hash slot and stores it on the owning primary (and
+that primary's configured replicas). Adding several Redis layers to a stack is
+not sharding: the stack can write a copy to each layer.
+
+```ts
+import { Cluster } from 'ioredis'
+import { CacheStack, MemoryLayer, RedisLayer } from 'layercache'
+
+const cluster = new Cluster([
+  { host: 'redis-1.internal', port: 6379 },
+  { host: 'redis-2.internal', port: 6379 }
+])
+
+const cache = new CacheStack([
+  new MemoryLayer({ ttl: 15_000, maxSize: 1_000 }), // Optional L1
+  new RedisLayer({ client: cluster, prefix: 'myapp:cache:', ttl: 300_000, commandTimeoutMs: 500 })
+])
+
+const product = await cache.get('product:42', async () => ({ id: 42, name: 'Example' }))
+
+// When shutting down:
+await cache.disconnect()
+await cluster.quit()
+```
+
+- **Key placement:** Use the layer's literal `prefix`, not ioredis `keyPrefix`.
+  Avoid putting a fixed hash tag such as `{myapp}` in the prefix: it sends all
+  entries to one slot. Redis distributes slots, not bytes, and does not route
+  around a primary simply because it is low on memory. Use the default primary
+  reads for read-after-write behavior; replica reads may lag.
+- **Bulk and maintenance:** Single-key commands let ioredis route cross-slot
+  reads, writes, and deletes in bounded batches. A batch is not atomic and
+  may partially succeed on error. Listing, prefix/pattern invalidation, clear,
+  and size inspect the known primaries, not replicas. SCAN is not a snapshot:
+  maintenance may miss or revisit keys that move during a reshard or failover.
+  Repeat maintenance after topology changes if exact coverage matters.
+  Keep a dedicated layer prefix; unprefixed clear and discovery remain opt-in.
+- **Related features:** `RedisSingleFlightCoordinator` and
+  `RedisGenerationStore` use single-key commands and accept this client. Keep
+  lock and generation keys outside the data prefix so clear cannot remove
+  metadata. `RedisInvalidationBus` supports regular Cluster pub/sub, not
+  sharded pub/sub, and messages are not replayed after a disconnect. Use it
+  with an L1 when local copies need cross-process invalidation.
+  `RedisFailureBackoffStore` also supports a Cluster client; keep its prefix
+  separate from cache data. The default
+  tag index is process-local; use a separate standalone (or Sentinel-backed)
+  Redis client for `RedisTagIndex` when sharing tags. Its multi-key operations
+  are not safe on the Cluster client, and adding a hash tag does not make its
+  enumeration cluster-wide.
+- **Failures:** ioredis handles topology refresh, MOVED/ASK, and failover for
+  key-routed requests. Configure its retry/connect behavior for your deployment.
+  If a command ultimately rejects or hits `commandTimeoutMs`, normal
+  `CacheStack` error/degradation settings apply; the timeout does not cancel a
+  Redis write already in flight. Replication is asynchronous, so a failover
+  can lose recent writes or locks. Do not use these locks as a correctness
+  guarantee for non-cache side effects.
+
 ### DiskLayer
 
 Persistent file-based caching with atomic writes and optional at-rest protection.
@@ -871,7 +931,8 @@ await cache.set('config', config, {
 
 Use `evictOnError` for definitive origin failures such as deletion. Returning
 `true` rejects with the original fetcher error rather than serving stale, and
-invalidates the key across cache layers and subscribed instances. Returning
+attempts to invalidate the unchanged entry in supported layers and subscribed
+instances. Returning
 `false` (or throwing from the predicate) leaves the normal stale policy in
 place. Circuit breaker, rate limiter, and coordinator errors do not invoke it.
 
@@ -888,7 +949,7 @@ miss. As with the fetcher itself, a deduplicated fetch uses the policy from
 the operation that runs it. Layers are checked for replacement values before
 deletion. Redis verifies and deletes the original bytes atomically at each key;
 explicitly local layers use the local write queue. An unavailable layer or a
-custom shared backend without conditional deletion prevents full invalidation;
+shared backend without conditional deletion, such as Memcached, prevents full invalidation;
 the caller still gets the original error. There is no transaction spanning
 multiple cache backends.
 
@@ -1088,10 +1149,16 @@ const coordinator = new RedisSingleFlightCoordinator({ client: redis })
 new CacheStack([...], {
   singleFlightCoordinator: coordinator,
   singleFlightLeaseMs: 3_000,
-  singleFlightMaxHoldMs: 60_000,
-  singleFlightRenewIntervalMs: 10_000,
+  singleFlightTimeoutMs: 5_000,
+  singleFlightMaxHoldMs: 60_000
 })
 ```
+
+The lock winner checks for a fresh value again before calling the origin, both
+on the initial acquire and after the waiter's retry. Normal waiters only poll.
+The extra read pass avoids a duplicate fetch if the previous owner just
+populated the key. Configure renewal below the initial lease; the default
+renews halfway through a normal lease (minimum interval: 100 ms).
 
 ### Cross-Server L1 Invalidation
 

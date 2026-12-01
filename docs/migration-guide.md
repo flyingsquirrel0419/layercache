@@ -8,6 +8,7 @@ Step-by-step instructions for migrating to layercache from other caching librari
 
 ## Table of Contents
 
+- [Unreleased rollout notes](#unreleased-rollout-notes)
 - [Upgrading to 4.0](#upgrading-to-40)
 - [Upgrading to 3.0](#upgrading-to-30)
 - [From node-cache-manager](#from-node-cache-manager)
@@ -16,6 +17,13 @@ Step-by-step instructions for migrating to layercache from other caching librari
 - [Operational Migration Tips](#operational-migration-tips)
 
 ---
+
+## Unreleased rollout notes
+
+- Distributed single-flight now defaults to a **3-second lease**, a **5-second waiter budget**, and a **60-second maximum hold**. Check deployments with custom lease or wait times: the waiter budget should outlive the initial lease, and only increase the maximum hold for known long-running fetches. Redis must permit the coordinator's Lua scripts to call `TIME`, `SET`, `GET`, `PEXPIRE`, and `DEL`. Older workers still use their own renewal behavior during a mixed-version rollout.
+- Fetchers receive `context.signal`. Existing fetchers can ignore it, but passing it to the origin client stops work after timeout, disconnect or lease loss. If you construct a `CacheFetcherContext` in tests or adapters, supply an `AbortSignal`.
+- For a sharded deployment, use a single `RedisLayer` backed by `ioredis.Cluster`. Keep a separate key prefix for data, and keep the shared `RedisTagIndex` on a standalone or Sentinel-backed client.
+- `failureBackoff`, `evictOnError`, and conditional `expireByKey` are opt-in. Verify supported backends before relying on selective deletion. A conditional expiry does not invalidate other processes' in-memory copies.
 
 ## Upgrading to 4.0
 

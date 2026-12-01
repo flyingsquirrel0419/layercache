@@ -7,9 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Support `ioredis.Cluster` in `RedisLayer` for sharded data, cross-slot batches, and maintenance across primary nodes. Pub/sub invalidation, generation storage, single-flight, and the shared backoff store can use a Cluster client; `RedisTagIndex` still needs a separate standalone or Sentinel-backed client. (#113)
+- Pass an `AbortSignal` to read-through fetchers for timeouts, shutdown, and loss of a confirmed Redis lease. A fetcher must honor the signal to stop upstream work; cancelled results are not cached. (#114)
+- Share per-key fetch failure cooldowns across instances with `failureBackoff` and `RedisFailureBackoffStore`. Cooldown does not extend stale windows. (#115)
+- Add `evictOnError` to avoid serving stale for selected fetcher errors. Eviction checks for replacement entries and supports Redis and process-local layers. Shared backends without conditional deletion, including Memcached, do not get the same guarantee. (#116)
+- Add a conditional `expireByKey` overload and optional hard expiry. Memory and Redis compare the observed entry before changing it; the operation is per layer and does not broadcast an unconditional eviction. (#117)
+
+### Changed
+
+- Default Redis single-flight to a 3-second lease and a 60-second maximum hold via `singleFlightMaxHoldMs`. The waiter budget remains 5 seconds. Review lease settings and Redis ACLs before rolling out. (#118)
+
 ### Fixed
 
-- Bound Redis single-flight lease renewal with `singleFlightMaxHoldMs` (60 seconds by default) and shorten the default lease to 3 seconds so the existing 5-second wait budget can outlive a crashed owner. Fetches that finish after losing their confirmed lease no longer start cache writes.
+- Stop renewing a Redis lock at the configured maximum hold and skip cache writes from fetchers that finish after losing confirmed ownership. Previously dispatched writes are not atomically fenced. (#118)
+- Recheck the cache after initially acquiring or reacquiring a distributed lock. A previous owner that filled the cache in that window no longer causes another origin fetch. Only the lock winner performs the additional read pass. (#119)
+
+### Tests
+
+- Add regressions for combined cancellation, lease expiry, shared backoff, conditional eviction, and late cache hits. Add an opt-in `npm run test:cluster` suite for a six-node Redis fixture, including slot movement and replica promotion.
 
 ## [5.0.0] — 2026-08-28
 

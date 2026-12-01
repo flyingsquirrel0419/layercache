@@ -22,12 +22,12 @@ import type { CacheWriteFence, CacheWriteKind } from './CacheStackLayerWriter'
 import type { CacheStackMaintenance } from './CacheStackMaintenance'
 import { planFreshReadPolicies, shouldStartBackgroundRefresh } from './CacheStackRuntimePolicy'
 import type { CircuitBreakerManager } from './CircuitBreakerManager'
-import type { FailureBackoff } from './FailureBackoff'
 import {
   type ConditionalCacheDelete,
   captureConditionalDelete,
   supportsConditionalDelete
 } from './ConditionalCacheDelete'
+import type { FailureBackoff } from './FailureBackoff'
 import type { FetchRateLimiter } from './FetchRateLimiter'
 import { FetchRateLimitError } from './FetchRateLimiter'
 import type { MetricsCollector } from './MetricsCollector'
@@ -421,7 +421,15 @@ export class CacheStackReader {
       let workerError: unknown
       const populate: SingleFlightWorker<T> = async (lease) => {
         try {
-          return await this.fetchAndPopulate(key, fetcher, options, clearEpoch, keyEpoch, { ...fetcherContext, signal }, lease)
+          return await this.fetchAndPopulate(
+            key,
+            fetcher,
+            options,
+            clearEpoch,
+            keyEpoch,
+            { ...fetcherContext, signal },
+            lease
+          )
         } catch (error) {
           workerFailed = true
           workerError = error
@@ -614,18 +622,27 @@ export class CacheStackReader {
       this.options.logger.debug?.('fetch', { key, durationMs: Date.now() - fetchStart })
     } catch (error) {
       if (
-        !signal.aborted && lease?.isActive() !== false &&
-        !(error instanceof FetchRateLimitError) && !(error instanceof CacheFailureBackoffError)
+        !signal.aborted &&
+        lease?.isActive() !== false &&
+        !(error instanceof FetchRateLimitError) &&
+        !(error instanceof CacheFailureBackoffError)
       ) {
         if (
-          failureBackoff && backoffToken &&
+          failureBackoff &&
+          backoffToken &&
           !this.options.maintenance.isWriteOutdated(key, expectedClearEpoch, expectedKeyEpoch)
         ) {
           await failureBackoff.record(key, backoffToken)
         }
         this.options.recordCircuitFailure(key, breakerKey, circuitBreakerOptions, error)
       }
-      if (!signal.aborted && lease?.isActive() !== false && fetcherFailed && evictionPredicate && this.shouldEvictOnError(key, evictionPredicate, error)) {
+      if (
+        !signal.aborted &&
+        lease?.isActive() !== false &&
+        fetcherFailed &&
+        evictionPredicate &&
+        this.shouldEvictOnError(key, evictionPredicate, error)
+      ) {
         try {
           if (snapshot) {
             await this.evictUnchangedEntry(key, snapshot, expectedClearEpoch, expectedKeyEpoch)
@@ -660,11 +677,9 @@ export class CacheStackReader {
         return undefined
       }
 
-      if (lease && !lease.isActive()) return undefined
-
       await this.options.storeEntry(key, 'empty', null, options, {
-        clearEpoch: expectedClearEpoch ?? this.options.maintenance.currentClearEpoch(),
-        keyEpoch: expectedKeyEpoch ?? this.options.maintenance.currentKeyEpoch(key)
+        clearEpoch: expectedClearEpoch,
+        keyEpoch: expectedKeyEpoch
       })
       return undefined
     }
@@ -695,11 +710,11 @@ export class CacheStackReader {
       return fetched
     }
 
-    if (lease && !lease.isActive()) return fetched
+    if (signal.aborted || lease?.isActive() === false) return fetched
 
     await this.options.storeEntry(key, 'value', fetched, options, {
-      clearEpoch: expectedClearEpoch ?? this.options.maintenance.currentClearEpoch(),
-      keyEpoch: expectedKeyEpoch ?? this.options.maintenance.currentKeyEpoch(key)
+      clearEpoch: expectedClearEpoch,
+      keyEpoch: expectedKeyEpoch
     })
     return fetched
   }
@@ -826,7 +841,12 @@ export class CacheStackReader {
       try {
         await this.fetchWithGuards(key, fetcher, options, clearEpoch, keyEpoch, false, fetcherContext, controller)
       } catch (error) {
-        if (error instanceof CacheFailureBackoffError || this.options.isDisconnecting() || (timeoutError && controller.signal.reason === timeoutError)) return
+        if (
+          error instanceof CacheFailureBackoffError ||
+          this.options.isDisconnecting() ||
+          (timeoutError && controller.signal.reason === timeoutError)
+        )
+          return
         this.options.metricsCollector.increment('refreshErrors')
         this.options.logger.warn?.('background-refresh-error', {
           key,

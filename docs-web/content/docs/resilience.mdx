@@ -11,6 +11,7 @@ Build fault-tolerant caches that handle failures gracefully without cascading er
 
 - [Graceful Degradation](#graceful-degradation)
 - [Circuit Breaker](#circuit-breaker)
+- [Shared cooldown and stale eviction](#shared-cooldown-and-stale-eviction)
 - [Write Policies](#write-policies)
 - [Write Strategies](#write-strategies)
 - [Fetcher Rate Limiting](#fetcher-rate-limiting)
@@ -267,6 +268,17 @@ console.log(`Circuit breaker trips: ${metrics.circuitBreakerTrips}`)
 ```
 
 ---
+
+## Shared cooldown and stale eviction
+
+- Use [shared per-key failure backoff](/docs/api#shared-per-key-fetch-failure-backoff)
+  when several application servers keep retrying a failing origin. They share
+  a Redis cooldown without extending any stale window.
+- Use [evict on selected fetcher errors](/docs/api#evict-on-selected-fetcher-errors)
+  when an error tells you the old entry should no longer be used, such as a
+  404 or 410. A failed eviction does not replace the fetcher's original error.
+  Shared backends without conditional deletion, such as Memcached, do not
+  provide the same eviction guarantee.
 
 ## Write Policies
 

@@ -234,6 +234,26 @@ describe('CacheStack', () => {
     await cache.disconnect()
   })
 
+  it('does not pass negative entries to the value predicate and can hard-expire them explicitly', async () => {
+    const cache = new CacheStack([new MemoryLayer()], { negativeCaching: true, negativeTtl: 60_000 })
+    const fetcher = vi.fn(async () => undefined)
+    const when = vi.fn(() => true)
+    await cache.get('empty', fetcher)
+    await expect(cache.getEntry('empty')).resolves.toMatchObject({ kind: 'empty' })
+    await expect(cache.expireByKey('empty', { hard: true, when })).resolves.toBe(false)
+    expect(when).not.toHaveBeenCalled()
+    await expect(cache.expireByKey('empty', { hard: true })).resolves.toBe(true)
+    await expect(cache.getEntry('empty')).resolves.toBeNull()
+  })
+
+  it('leaves unwrapped entries unchanged for soft conditional expiry', async () => {
+    const layer = new MemoryLayer()
+    const cache = new CacheStack([layer])
+    await layer.set('legacy', 'raw')
+    await expect(cache.expireByKey<string>('legacy', { when: (value) => value === 'raw' })).resolves.toBe(false)
+    await expect(layer.get('legacy')).resolves.toBe('raw')
+  })
+
   it('returns false for non-CAS layers without expiring their entries', async () => {
     const layer = new RecordingLayer('custom', 60_000)
     const cache = new CacheStack([layer])

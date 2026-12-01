@@ -292,6 +292,30 @@ Marks one exact key as no longer fresh while keeping the cached value available 
 await cache.expireByKey('user:123') // expires only user:123
 ```
 
+#### `cache.expireByKey<T>(key, { when, hard }): Promise<boolean>`
+
+Checks the current value in each supported layer, then expires that copy only if
+it still matches what was checked. Returns `true` if at least one copy changed.
+Use `hard: true` to delete a matching copy instead of retaining its stale windows.
+
+```ts
+await cache.expireByKey<{ items: { id: string }[] }>('list:home', {
+  when: (value) => value.items.some((item) => item.id === changedId),
+  hard: true
+})
+```
+
+Keep `when` side-effect-free: it can be called once per supported layer, and
+won't be called for negative-cache markers. A soft expiry doesn't extend the
+existing stale or storage deadlines. The operation is atomic per layer, not
+across the stack. Memory and Redis (6+) support this operation; other layers are
+skipped unless they implement `mutateEntryIfUnchanged`. Redis matches the exact
+stored bytes, so a replacement with identical bytes is treated as equal.
+
+This overload doesn't publish unconditional invalidation messages: another
+process's local copies may differ and cannot safely be expired by key alone.
+Use the existing unconditional APIs when every copy must be invalidated.
+
 #### `cache.expireByKeys(keys): Promise<void>`
 
 Expires only the exact keys provided without deleting their stored values.
@@ -592,6 +616,8 @@ new RedisLayer({
 
 `commandTimeoutMs` applies a per-command timeout to Redis round-trips. When a Redis command exceeds this threshold, the layer surfaces an error so `CacheStack` can trigger graceful degradation instead of waiting on a slow dependency indefinitely.
 
+For a sharded deployment, see [Redis Cluster](/docs/distributed#redis-cluster).
+
 ### DiskLayer
 
 Persistent file-based caching with atomic writes and optional at-rest protection.
@@ -697,6 +723,8 @@ class MyCustomLayer implements CacheLayer {
 | `writeStrategy` | `'write-through' \| 'write-behind'` | `'write-through'` | Write batching strategy |
 | `writeBehind` | `WriteBehindOptions` | - | Batch size, flush interval, max queue |
 | `writeCoordination` | `{ maxPendingWrites?; maxActiveKeys?; maxPendingWritesPerKey? }` | `10000 / 10000 / 1000` | Finite admission limits for per-key write ordering state |
+| `failureBackoff` | `number` | - | Suppress per-key origin retries for this many milliseconds after a fetcher fails (requires `failureBackoffStore`) |
+| `failureBackoffStore` | `CacheFailureBackoffStore` | - | Shared store for per-key failure backoff |
 | `fetcherRateLimit` | `RateLimitOptions` | - | Global rate limiting |
 | `backgroundRefreshTimeoutMs` | `number` | `30000` | Max time for stale refresh attempts |
 | `singleFlightCoordinator` | `RedisSingleFlightCoordinator` | - | Distributed deduplication |
@@ -761,6 +789,7 @@ await cache.get('user:1', fetchFromApi, {
 | `negativeTtl` | `number` | Short TTL for misses |
 | `staleWhileRevalidate` | `number \| LayerTtlMap` | Return stale and refresh in background |
 | `staleIfError` | `number \| LayerTtlMap` | Keep serving stale if refresh fails |
+| `evictOnError` | `(error: unknown) => boolean` | Evict on selected fetcher errors instead of serving stale |
 | `ttlJitter` | `number \| LayerTtlMap` | +/- random jitter on expiry |
 | `slidingTtl` | `boolean` | Reset TTL on every read |
 | `refreshAhead` | `number` | Trigger background refresh when TTL drops below threshold |
@@ -839,6 +868,32 @@ await cache.set('config', config, {
   staleIfError: 300_000           // serve stale for 5min if refresh fails
 })
 ```
+
+### Evict on Selected Fetcher Errors
+
+Use `evictOnError` for definitive origin failures such as deletion. Returning
+`true` rejects with the original fetcher error rather than serving stale, and
+attempts to invalidate the unchanged entry in supported layers and subscribed
+instances. Returning
+`false` (or throwing from the predicate) leaves the normal stale policy in
+place. Circuit breaker, rate limiter, and coordinator errors do not invoke it.
+
+```ts
+await cache.get('item:123', fetchItem, {
+  staleIfError: 300_000,
+  evictOnError: (error) => error instanceof HttpError && [404, 410].includes(error.status)
+})
+```
+
+A stale-while-revalidate read can still return the old value before the
+background fetch finishes. Once that fetch invalidates the key, later reads
+miss. As with the fetcher itself, a deduplicated fetch uses the policy from
+the operation that runs it. Layers are checked for replacement values before
+deletion. Redis verifies and deletes the original bytes atomically at each key;
+explicitly local layers use the local write queue. An unavailable layer or a
+shared backend without conditional deletion, such as Memcached, prevents full invalidation;
+the caller still gets the original error. There is no transaction spanning
+multiple cache backends.
 
 ### Sliding TTL
 
@@ -939,6 +994,42 @@ await cache.get('fragile-key', fetch, {
 })
 ```
 
+### Shared per-key fetch failure backoff
+
+Use the same Redis deployment and dedicated backoff prefix on every replica of
+a logical cache. If storing data and backoff in the same database, use a
+separate, nonempty data prefix so scans never include backoff entries. Leave this option off if you do not want shared backoff.
+
+```typescript
+import { CacheStack, MemoryLayer, RedisFailureBackoffStore, RedisLayer } from 'layercache'
+
+const cache = new CacheStack(
+  [new MemoryLayer(), new RedisLayer({ client: redis, prefix: 'catalog:data:' })],
+  {
+    staleIfError: 300_000,
+    failureBackoff: 10_000,
+    failureBackoffStore: new RedisFailureBackoffStore({ client: redis, prefix: 'catalog:backoff' })
+  }
+)
+```
+
+The first failure still surfaces the original error when no stale value is
+available. On subsequent attempts during cooldown, reads with a fetcher reuse
+an eligible stale value without calling the origin or throw
+`CacheFailureBackoffError` (with `retryAfterMs`) on a cold miss. Fresh hits and
+reads without a fetcher are unchanged. The cooldown does not extend any stale
+window or store the origin error message. Successful read-through writes,
+`set()`, and `mset()` clear it; deletes and invalidations do not reset it.
+A Redis failure or command timeout (1 second by default) disables backoff for
+the affected operation rather than failing the cache read or write.
+
+Backoff is per key, not a process-wide circuit breaker. Use a distributed
+single-flight coordinator as well if concurrent first attempts must be
+deduplicated. Overlapping fetch attempts cannot put a key back into cooldown
+after a completed write; their generation token expires after five minutes by
+default. For fetchers that legitimately take longer, tune the store's
+`attemptTtlMs` or leave the default to skip recording very late failures.
+
 ### Write Policies
 
 ```ts
@@ -1000,10 +1091,16 @@ const coordinator = new RedisSingleFlightCoordinator({ client: redis })
 new CacheStack([...], {
   singleFlightCoordinator: coordinator,
   singleFlightLeaseMs: 3_000,
-  singleFlightMaxHoldMs: 60_000,
-  singleFlightRenewIntervalMs: 10_000,
+  singleFlightTimeoutMs: 5_000,
+  singleFlightMaxHoldMs: 60_000
 })
 ```
+
+The lock winner checks for a fresh value again before calling the origin, both
+on the initial acquire and after the waiter's retry. Normal waiters only poll.
+The extra read pass avoids a duplicate fetch if the previous owner just
+populated the key. Configure renewal below the initial lease; the default
+renews halfway through a normal lease (minimum interval: 100 ms).
 
 ### Cross-Server L1 Invalidation
 

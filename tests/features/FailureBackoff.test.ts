@@ -36,6 +36,23 @@ describe('shared per-key failure backoff', () => {
     expect(() => new CacheStack([new MemoryLayer()], { failureBackoff: 0.1 })).toThrow(/positive integer/)
   })
 
+  it('checks shared cooldown before entering a rate-limited fetch queue', async () => {
+    const { cache } = createCache('rate-limited', { fetcherRateLimit: { maxConcurrent: 1 } })
+    const origin = vi.fn(originFailure)
+    await expect(cache.get('key', origin)).rejects.toThrow('origin unavailable')
+    await expect(cache.get('key', origin)).rejects.toBeInstanceOf(CacheFailureBackoffError)
+    expect(origin).toHaveBeenCalledOnce()
+  })
+
+  it('rejects invalid Redis duration and never treats the cooldown marker as a generation token', async () => {
+    const client = createTestRedis()
+    expect(() => new RedisFailureBackoffStore({ client, attemptTtlMs: 0 })).toThrow(RangeError)
+    const store = new RedisFailureBackoffStore({ client })
+    await expect(store.recordFailure('validation', 'valid-attempt', 2_147_483_648)).rejects.toThrow(RangeError)
+    await store.recordFailure('validation', 'cooldown', 100)
+    await expect(store.retryAfterMs('validation')).resolves.toBe(0)
+  })
+
   it('serves stale-if-error from a freshly started instance, then retries after cooldown', async () => {
     const { cache: first, redis } = createCache('stale-error', { staleIfError: 60_000 })
     const key = 'api:user'

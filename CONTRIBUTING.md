@@ -118,3 +118,20 @@ Participation in this project is governed by the [Code of Conduct](./CODE_OF_CON
 ---
 
 Thank you for helping make layercache better!
+
+
+### Redis Cluster integration test
+
+With Redis 7's `redis-server` and `redis-cli` on your PATH, run
+`sh tests/cluster/start.sh` in one terminal. It starts a disposable loopback
+cluster (three primaries and three replicas) on ports 17300–17305. Once the
+fixture is ready, run the following from another terminal:
+
+```sh
+REDIS_CLUSTER_NODES=127.0.0.1:17300 REDIS_CLUSTER_TEST_TOPOLOGY=1 npm run test:cluster
+```
+
+Only enable the slot-movement and failover tests against this disposable fixture. Stop the fixture
+with Ctrl+C after testing. Set `REDIS_CLUSTER_BASE_PORT` before startup and adjust
+the test address if the default ports are unavailable. This suite is separate from
+the unit suite and single-node Redis integration suite.

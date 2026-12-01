@@ -1,10 +1,80 @@
 import { Transform } from 'node:stream'
-import type Redis from 'ioredis'
+import type { Cluster, Redis } from 'ioredis'
 import { describe, expect, it, vi } from 'vitest'
 import { RedisLayer } from '../../src/layers/RedisLayer'
 import { JsonSerializer } from '../../src/serialization/JsonSerializer'
 import { MsgpackSerializer } from '../../src/serialization/MsgpackSerializer'
 import { createTestRedis, realRedisTest } from '../helpers/test-redis'
+
+describe('RedisLayer Cluster client checks', () => {
+  it('rejects an ioredis keyPrefix that would disagree with cluster-wide scans', () => {
+    const client = { nodes: vi.fn(), options: { keyPrefix: 'client:' } } as unknown as Cluster
+    expect(() => new RedisLayer({ client, prefix: 'layer:' })).toThrow(/layer prefix instead of ioredis keyPrefix/)
+  })
+
+  it('routes batches as single-key commands and scans each primary with literal prefix ownership', async () => {
+    const values = new Map<string, Buffer>()
+    const prefix = 'audit:[tenant]*:'
+    const first = {
+      ping: vi.fn(async () => 'PONG'),
+      scan: vi
+        .fn()
+        .mockResolvedValueOnce(['1', [`${prefix}a`, 'other:1']])
+        .mockResolvedValueOnce(['0', [`${prefix}a`]])
+    }
+    const second = { ping: vi.fn(async () => 'PONG'), scan: vi.fn().mockResolvedValue(['0', [`${prefix}b`]]) }
+    const fake = {
+      status: 'wait',
+      options: {},
+      ping: vi.fn(async () => 'PONG'),
+      nodes: vi.fn(() => [first, second]),
+      set: vi.fn(async (key: string, data: string | Buffer) => values.set(key, Buffer.from(data))),
+      getBuffer: vi.fn(async (key: string) => values.get(key) ?? null),
+      del: vi.fn(async (key: string) => Number(values.delete(key)))
+    }
+    const layer = new RedisLayer({ client: fake as unknown as Cluster, prefix, ttl: 60_000 })
+    await layer.setMany([
+      { key: 'a', value: 'old' },
+      { key: 'a', value: 'latest', ttl: 2_000 },
+      { key: 'b', value: 2 }
+    ])
+    expect(fake.set.mock.calls).toEqual([
+      [`${prefix}a`, '"latest"', 'PX', 2_000],
+      [`${prefix}b`, '2']
+    ])
+    await expect(layer.getMany(['b', 'missing', 'a', 'b'])).resolves.toEqual([2, null, 'latest', 2])
+    await expect(layer.keys()).resolves.toEqual(['a', 'b'])
+    expect(fake.ping).toHaveBeenCalledOnce()
+    expect(fake.nodes).toHaveBeenCalledWith('master')
+    expect(first.scan).toHaveBeenLastCalledWith('1', 'MATCH', expect.any(String), 'COUNT', 100)
+    await layer.deleteMany(['b', 'a'])
+    expect(fake.del.mock.calls).toEqual([[`${prefix}b`], [`${prefix}a`]])
+    expect(values.size).toBe(0)
+  })
+
+  it('totals primary key counts and fails the health check if a known primary is unreachable', async () => {
+    const good = { dbsize: vi.fn(async () => 3), ping: vi.fn(async () => 'PONG') }
+    const bad = {
+      dbsize: vi.fn(async () => 4),
+      ping: vi.fn(async () => {
+        throw new Error('offline')
+      })
+    }
+    const client = { nodes: () => [good, bad], status: 'ready', options: {} } as unknown as Cluster
+    const layer = new RedisLayer({ client })
+    await expect(layer.size()).resolves.toBe(7)
+    await expect(layer.ping()).resolves.toBe(false)
+    expect(good.ping).toHaveBeenCalledOnce()
+    expect(bad.ping).toHaveBeenCalledOnce()
+  })
+
+  it('does not report success or an empty keyspace when no cluster primary is known', async () => {
+    const client = { nodes: vi.fn(() => []), status: 'ready', options: {} } as unknown as Cluster
+    const layer = new RedisLayer({ client, prefix: 'layer:' })
+    await expect(layer.keys()).rejects.toThrow(/no known primary/)
+    await expect(layer.ping()).resolves.toBe(false)
+  })
+})
 
 async function sleep(ms: number): Promise<void> {
   await new Promise((resolve) => {
@@ -36,6 +106,14 @@ describe('RedisLayer', () => {
     await layer.set('user:1', { id: 1, name: 'Alice' })
 
     await expect(layer.get('user:1')).resolves.toEqual({ id: 1, name: 'Alice' })
+  })
+
+  it('keeps result positions when a Redis pipeline has no results', async () => {
+    const pipeline = { getBuffer: vi.fn(), exec: vi.fn(async () => null) }
+    const fake = { pipeline: () => pipeline } as unknown as Redis
+    const layer = new RedisLayer({ client: fake, prefix: 'test:' })
+    await expect(layer.getMany(['a', 'b'])).resolves.toEqual([null, null])
+    expect(pipeline.getBuffer.mock.calls).toEqual([['test:a'], ['test:b']])
   })
 
   it('supports empty bulk operations and unprefixed dbsize counting', async () => {

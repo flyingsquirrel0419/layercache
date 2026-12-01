@@ -84,6 +84,51 @@ describe('read-through fetch cancellation', () => {
     await cache.disconnect()
   })
 
+  it('rejects an already-revoked lease without calling the origin or degrading', async () => {
+    const revoked = AbortSignal.abort(new Error('lease revoked'))
+    const coordinator: CacheSingleFlightCoordinator = {
+      execute: async (_key, _options, worker) => worker({ signal: revoked, isActive: () => false })
+    }
+    const cache = new CacheStack([new MemoryLayer()], {
+      singleFlightCoordinator: coordinator,
+      gracefulDegradation: true
+    })
+    const fetcher = vi.fn(async () => 'should never run')
+    await expect(cache.get('key', fetcher)).rejects.toThrow('lease revoked')
+    expect(fetcher).not.toHaveBeenCalled()
+    await cache.disconnect()
+  })
+
+  it('honors coordinators exposing lease ownership without an abort signal', async () => {
+    const coordinator: CacheSingleFlightCoordinator = {
+      execute: async (_key, _options, worker) => worker({ isActive: () => false })
+    }
+    const cache = new CacheStack([new MemoryLayer()], {
+      singleFlightCoordinator: coordinator,
+      gracefulDegradation: true
+    })
+    const fetcher = vi.fn(async () => 'should never run')
+    await expect(cache.get('key', fetcher)).rejects.toThrow('lease no longer valid')
+    expect(fetcher).not.toHaveBeenCalled()
+    await cache.disconnect()
+  })
+
+  it('does not write a negative entry if the key was invalidated during the fetch', async () => {
+    const cache = new CacheStack([new MemoryLayer()], { negativeCaching: true, negativeTtl: 60_000 })
+    let finish!: (value: undefined) => void
+    const pending = new Promise<undefined>((resolve) => {
+      finish = resolve
+    })
+    const fetcher = vi.fn(() => pending)
+    const result = cache.get('key', fetcher)
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledOnce())
+    await cache.delete('key')
+    finish(undefined)
+    await expect(result).resolves.toBeUndefined()
+    await expect(cache.getEntry('key')).resolves.toBeNull()
+    await cache.disconnect()
+  })
+
   it('passes lease-loss cancellation to the fetcher without retrying outside the coordinator', async () => {
     const lease = new AbortController()
     const coordinator: CacheSingleFlightCoordinator = {
