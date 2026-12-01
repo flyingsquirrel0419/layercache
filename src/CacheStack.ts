@@ -60,6 +60,7 @@ import {
   type CacheEntryResult,
   type CacheEntryWriteKind,
   type CacheEntryWriteOptions,
+  type CacheExpireOptions,
   type CacheFetcher,
   type CacheGetOptions,
   type CacheHealthCheckResult,
@@ -584,10 +585,25 @@ export class CacheStack extends EventEmitter {
   /**
    * Marks one exact key expired without deleting its stale value.
    */
-  async expireByKey(key: string): Promise<void> {
-    await this.observeOperation('layercache.expire_by_key', { 'layercache.key': String(key ?? '') }, async () => {
+  expireByKey(key: string): Promise<void>
+  expireByKey<T>(key: string, options: CacheExpireOptions<T>): Promise<boolean>
+  expireByKey<T>(key: string, options: CacheExpireOptions<T> | undefined): Promise<boolean | undefined>
+  expireByKey<T>(key: string, options?: CacheExpireOptions<T>): Promise<void> | Promise<boolean | undefined> {
+    return this.observeOperation('layercache.expire_by_key', { 'layercache.key': String(key ?? '') }, async () => {
       const normalizedKey = this.qualifyKey(validateCacheKey(key))
       await this.awaitStartup('expireByKey')
+      if (options !== undefined) {
+        const changed = await this.invalidation.expireMatchingKey(this.layers, normalizedKey, options)
+        if (changed) {
+          const keys = [normalizedKey]
+          this.maintenance.bumpKeyEpochs(keys)
+          this.metricsCollector.increment('invalidations')
+          this.logger.debug?.('expire', { keys })
+          this.emit('expire', { keys })
+        }
+        return changed
+      }
+
       await this.expireKeys([normalizedKey])
       await this.publishInvalidation({
         scope: 'key',
@@ -595,6 +611,7 @@ export class CacheStack extends EventEmitter {
         sourceId: this.instanceId,
         operation: 'expire'
       })
+      return undefined
     })
   }
 

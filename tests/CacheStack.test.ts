@@ -7,7 +7,7 @@ import { MemoryLayer } from '../src/layers/MemoryLayer'
 import { RedisLayer } from '../src/layers/RedisLayer'
 import { RedisSingleFlightCoordinator } from '../src/singleflight/RedisSingleFlightCoordinator'
 import { type CacheLayer, CacheMissError, type InvalidationBus, type InvalidationMessage } from '../src/types'
-import { createTestRedis, realRedisTest } from './helpers/test-redis'
+import { createTestRedis, isRealRedis, realRedisTest } from './helpers/test-redis'
 
 class RecordingLayer implements CacheLayer {
   readonly name: string
@@ -157,6 +157,182 @@ describe('CacheStack', () => {
     await expect(cache.inspect('user:1:posts')).resolves.toEqual(expect.objectContaining({ isStale: true }))
     await expect(cache.inspect('post:1')).resolves.toEqual(expect.objectContaining({ isStale: true }))
     expect(cache.getMetrics().deletes).toBe(0)
+  })
+
+  it('conditionally expires a matching value and retains only its existing stale window', async () => {
+    const layer = new MemoryLayer()
+    const cache = new CacheStack([layer])
+    const value = { items: [1, 2] }
+    await cache.set('list:home', value, { ttl: 60_000, staleWhileRevalidate: 30_000 })
+    const before = await layer.getEntry<{ staleUntil: number }>('list:home')
+
+    await expect(cache.expireByKey<typeof value>('missing', { when: () => true })).resolves.toBe(false)
+    await expect(cache.expireByKey<typeof value>('list:home', { when: (v) => v.items.includes(3) })).resolves.toBe(
+      false
+    )
+    await expect(cache.getEntry('list:home')).resolves.toMatchObject({ state: 'fresh' })
+    await expect(cache.expireByKey<typeof value>('list:home', { when: (v) => v.items.includes(2) })).resolves.toBe(true)
+    await expect(cache.getEntry('list:home')).resolves.toMatchObject({ state: 'stale-while-revalidate', value })
+    await expect(layer.getEntry('list:home')).resolves.toMatchObject({ staleUntil: before?.staleUntil })
+    await expect(cache.expireByKey<typeof value>('list:home', { when: () => true })).resolves.toBe(false)
+    await expect(cache.expireByKey<typeof value>('list:home', { hard: true, when: () => true })).resolves.toBe(true)
+    await expect(cache.getEntry('list:home')).resolves.toBeNull()
+  })
+
+  it('keeps a concurrently replaced memory entry even when it reuses the same value reference', async () => {
+    const cache = new CacheStack([new MemoryLayer()])
+    const value = { items: [1] }
+    let release!: () => void
+    let observed!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const ready = new Promise<void>((resolve) => {
+      observed = resolve
+    })
+    await cache.set('list:home', value)
+    const expiry = cache.expireByKey<typeof value>('list:home', {
+      hard: true,
+      when: async (entry) => {
+        expect(entry).toBe(value)
+        observed()
+        await gate
+        return true
+      }
+    })
+    await ready
+    try {
+      await cache.set('list:home', value)
+    } finally {
+      release()
+    }
+    await expect(expiry).resolves.toBe(false)
+    await expect(cache.getEntry('list:home')).resolves.toMatchObject({ state: 'fresh', value })
+  })
+
+  it('does not use a matching local copy to expire a different shared value or broadcast an unconditional expiry', async () => {
+    const layer = new MemoryLayer()
+    const remote = new RedisLayer({ client: createTestRedis(), prefix: 'conditional-tier:' })
+    const bus = new InMemoryInvalidationBus()
+    const cache = new CacheStack([layer, remote], { invalidationBus: bus })
+    await cache.set('list:home', { version: 1 }, { ttl: 60_000, staleWhileRevalidate: 30_000 })
+    await remote.set(
+      'list:home',
+      createStoredValueEnvelope({ kind: 'value', value: { version: 2 }, freshTtlMs: 60_000 })
+    )
+    const publish = vi.spyOn(bus, 'publish')
+
+    await expect(
+      cache.expireByKey<{ version: number }>('list:home', {
+        hard: true,
+        when: (v) => v.version === 1
+      })
+    ).resolves.toBe(true)
+    expect(publish).not.toHaveBeenCalled()
+    await expect(remote.get('list:home')).resolves.toEqual({ version: 2 })
+    await expect(cache.get('list:home')).resolves.toEqual({ version: 2 })
+    await cache.disconnect()
+  })
+
+  it('returns false for non-CAS layers without expiring their entries', async () => {
+    const layer = new RecordingLayer('custom', 60_000)
+    const cache = new CacheStack([layer])
+    await cache.set('list:home', 'original')
+    const when = vi.fn(() => true)
+
+    await expect(cache.expireByKey('list:home', { when, hard: true })).resolves.toBe(false)
+    expect(when).not.toHaveBeenCalled()
+    await expect(cache.get('list:home')).resolves.toBe('original')
+  })
+
+  it('uses qualified names for conditional expiry and removes soft-expired entries without stale windows', async () => {
+    const layer = new MemoryLayer()
+    const cache = new CacheStack([layer])
+    const scoped = cache.namespace('teams')
+    await scoped.set('home', 1)
+    await cache.set('home', 2)
+
+    await expect(scoped.expireByKey<number>('home', { when: (n) => n === 1 })).resolves.toBe(true)
+    await expect(scoped.getEntry('home')).resolves.toBeNull()
+    await expect(cache.get('home')).resolves.toBe(2)
+  })
+
+  it('conditionally updates and deletes uncompressed Redis entries without repairing unparseable data', async () => {
+    const client = createTestRedis()
+    if (!isRealRedis) {
+      // ioredis-mock passes Buffers as JS objects to Lua, unlike Redis byte strings.
+      // These fixtures are UTF-8; the real-only test exercises arbitrary binary bytes.
+      const evaluate = client.eval.bind(client)
+      const testEval = (script: string, keys: number, ...args: Array<string | Buffer>) =>
+        evaluate(script, keys, ...args.map((arg) => (Buffer.isBuffer(arg) ? arg.toString('utf8') : arg)))
+      vi.spyOn(client, 'eval').mockImplementation(testEval as typeof client.eval)
+    }
+    const layer = new RedisLayer({ client, prefix: 'conditional-data:' })
+    const cache = new CacheStack([layer])
+    const key = 'list:home'
+    const when = vi.fn((value: string) => value === 'before')
+    await expect(cache.expireByKey(key, { when })).resolves.toBe(false)
+    await client.set('conditional-data:list:home', 'not-json')
+    await expect(cache.expireByKey(key, { when, hard: true })).resolves.toBe(false)
+    expect(when).not.toHaveBeenCalled()
+    await expect(client.get('conditional-data:list:home')).resolves.toBe('not-json')
+
+    await cache.set(key, 'before', { ttl: 60_000, staleIfError: 30_000 })
+    await expect(cache.expireByKey(key, { when: () => false })).resolves.toBe(false)
+    await expect(cache.expireByKey(key, { when })).resolves.toBe(true)
+    await expect(cache.getEntry(key)).resolves.toMatchObject({ value: 'before', state: 'stale-if-error' })
+    await expect(cache.expireByKey(key, { when, hard: true })).resolves.toBe(true)
+    await expect(client.get('conditional-data:list:home')).resolves.toBeNull()
+  })
+
+  realRedisTest.it('compares original compressed Redis bytes atomically and preserves the storage TTL', async () => {
+    const client = createTestRedis()
+    const layer = new RedisLayer({ client, prefix: 'conditional-cas:', compression: 'gzip', compressionThreshold: 1 })
+    const otherLayer = new RedisLayer({
+      client: createTestRedis(),
+      prefix: 'conditional-cas:',
+      compression: 'gzip',
+      compressionThreshold: 1
+    })
+    const cache = new CacheStack([layer])
+    const other = new CacheStack([otherLayer])
+    const ttl = { ttl: 60_000, staleWhileRevalidate: 30_000 }
+    const key = 'list:home'
+    const redisKey = 'conditional-cas:list:home'
+    let release!: () => void
+    let observed!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const ready = new Promise<void>((resolve) => {
+      observed = resolve
+    })
+    await cache.set(key, { version: 1 }, ttl)
+    const expiry = cache.expireByKey<{ version: number }>(key, {
+      when: async (entry) => {
+        expect(entry.version).toBe(1)
+        observed()
+        await gate
+        return true
+      }
+    })
+    await ready
+    try {
+      await other.set(key, { version: 2 }, ttl)
+    } finally {
+      release()
+    }
+    await expect(expiry).resolves.toBe(false)
+    await expect(cache.getEntry(key)).resolves.toMatchObject({ state: 'fresh', value: { version: 2 } })
+
+    const storageExpiry = await client.pexpiretime(redisKey)
+    await expect(cache.expireByKey<{ version: number }>(key, { when: (v) => v.version === 2 })).resolves.toBe(true)
+    await expect(other.getEntry(key)).resolves.toMatchObject({ state: 'stale-while-revalidate', value: { version: 2 } })
+    await expect(client.pexpiretime(redisKey)).resolves.toBe(storageExpiry)
+    await expect(
+      cache.expireByKey<{ version: number }>(key, { hard: true, when: (v) => v.version === 2 })
+    ).resolves.toBe(true)
+    await expect(other.getEntry(key)).resolves.toBeNull()
   })
 
   it('rejects invalid tag input', async () => {

@@ -1,5 +1,5 @@
 import { unwrapStoredValue } from '../internal/StoredValue'
-import type { CacheLayer, CacheLayerSetManyEntry } from '../types'
+import type { CacheLayer, CacheLayerEntryMutation, CacheLayerSetManyEntry } from '../types'
 
 export interface MemoryLayerSnapshotEntry {
   /** Cache key stored in the snapshot. */
@@ -108,6 +108,27 @@ export class MemoryLayer implements CacheLayer {
     // FIFO: access does not affect eviction order — no update needed
 
     return entry.value as T
+  }
+
+  /** Applies a mutation only if the same live entry still occupies the key. */
+  async mutateEntryIfUnchanged(
+    key: string,
+    transform: (stored: unknown) => CacheLayerEntryMutation | Promise<CacheLayerEntryMutation>
+  ): Promise<boolean> {
+    const entry = this.entries.get(key)
+    if (!entry || this.isExpired(entry)) {
+      return false
+    }
+    const mutation = await transform(entry.value)
+    if (!mutation || this.entries.get(key) !== entry || this.isExpired(entry)) {
+      return false
+    }
+    if (mutation.kind === 'delete') {
+      this.entries.delete(key)
+    } else {
+      this.entries.set(key, { ...entry, value: mutation.value })
+    }
+    return true
   }
 
   /**
