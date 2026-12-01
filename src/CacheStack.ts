@@ -40,6 +40,7 @@ import {
   validateTtlPolicy
 } from './internal/CacheStackValidation'
 import { CircuitBreakerManager } from './internal/CircuitBreakerManager'
+import { FailureBackoff } from './internal/FailureBackoff'
 import { FetchRateLimiter } from './internal/FetchRateLimiter'
 import { MetricsCollector } from './internal/MetricsCollector'
 import { isStoredValueEnvelope, resolveStoredValue } from './internal/StoredValue'
@@ -170,6 +171,7 @@ export class CacheStack extends EventEmitter {
   private nextOperationId = 0
   private currentGeneration?: number
   private isDisconnecting = false
+  private readonly failureBackoff?: FailureBackoff
   private readonly reader: CacheStackReader
   private disconnectPromise?: Promise<void>
 
@@ -217,6 +219,9 @@ export class CacheStack extends EventEmitter {
       if (waitTimeoutMs <= leaseMs) {
         this.logger.warn?.('single-flight-wait-timeout-not-longer-than-lease', { waitTimeoutMs, leaseMs })
       }
+    }
+    if (options.failureBackoff !== undefined && options.failureBackoffStore) {
+      this.failureBackoff = new FailureBackoff(options.failureBackoffStore, options.failureBackoff, this.logger)
     }
     this.tagIndex = options.tagIndex ?? new TagIndex()
     this.keyDiscovery = new CacheKeyDiscovery({
@@ -294,6 +299,7 @@ export class CacheStack extends EventEmitter {
       tagIndex: this.tagIndex,
       circuitBreakerManager: this.circuitBreakerManager,
       fetchRateLimiter: this.fetchRateLimiter,
+      failureBackoff: this.failureBackoff,
       stampedeGuard: this.stampedeGuard,
       ttlResolver: this.ttlResolver,
       logger: this.logger,
@@ -1212,6 +1218,7 @@ export class CacheStack extends EventEmitter {
     if (this.maintenance.isWriteOutdated(key, clearEpoch, keyEpoch)) {
       return false
     }
+    if (this.failureBackoff) await this.failureBackoff.clear(key)
     if (resolvedOptions?.tags) {
       await this.tagIndex.track(key, resolvedOptions.tags)
     } else {
@@ -1237,6 +1244,14 @@ export class CacheStack extends EventEmitter {
     const { clearEpoch, entryEpochs } = await this.layerWriter.writeBatch(resolvedEntries)
     if (clearEpoch !== this.maintenance.currentClearEpoch()) {
       return
+    }
+
+    const failureBackoff = this.failureBackoff
+    if (failureBackoff) {
+      const committedKeys = [...entryEpochs].filter(
+        ([key, epoch]) => !this.maintenance.isWriteOutdated(key, clearEpoch, epoch)
+      )
+      await Promise.all(committedKeys.map(([key]) => failureBackoff.clear(key)))
     }
 
     for (const entry of resolvedEntries) {
@@ -1633,6 +1648,16 @@ export class CacheStack extends EventEmitter {
 
     if (this.options.stampedePrevention === false && this.options.singleFlightCoordinator) {
       throw new Error('singleFlightCoordinator requires stampedePrevention to remain enabled.')
+    }
+
+    if (this.options.failureBackoff !== undefined) {
+      const duration = this.options.failureBackoff
+      if (!Number.isSafeInteger(duration) || duration <= 0 || duration > 2_147_483_647) {
+        throw new RangeError('failureBackoff must be a positive integer no larger than 2147483647.')
+      }
+      if (!this.options.failureBackoffStore) {
+        throw new Error('failureBackoff requires a failureBackoffStore.')
+      }
     }
 
     validateLayerNumberOption('negativeTtl', this.options.negativeTtl)

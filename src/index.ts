@@ -21,6 +21,8 @@ export { MemcachedLayer } from './layers/MemcachedLayer'
 export type { MemcachedClient } from './layers/MemcachedLayer'
 export { JsonSerializer, type JsonSerializerOptions } from './serialization/JsonSerializer'
 export { MsgpackSerializer, type MsgpackSerializerOptions } from './serialization/MsgpackSerializer'
+export { CacheFailureBackoffError } from './backoff/CacheFailureBackoffError'
+export { RedisFailureBackoffStore } from './backoff/RedisFailureBackoffStore'
 export { RedisSingleFlightCoordinator } from './singleflight/RedisSingleFlightCoordinator'
 export { StampedeGuard } from './stampede/StampedeGuard'
 export { createPrometheusMetricsExporter } from './metrics/PrometheusExporter'
@@ -38,6 +40,8 @@ export {
   type CacheEntryResult,
   type CacheGenerationCleanupOptions,
   type CacheDegradationOptions,
+  type CacheFailureBackoffAttempt,
+  type CacheFailureBackoffStore,
   type CacheFetcher,
   type CacheFetcherContext,
   type CacheHitRateSnapshot,

@@ -1,3 +1,4 @@
+import { CacheFailureBackoffError } from '../backoff/CacheFailureBackoffError'
 import { DEFAULT_SINGLE_FLIGHT_LEASE_MS, DEFAULT_SINGLE_FLIGHT_TIMEOUT_MS } from '../singleflight/timing'
 import type { StampedeGuard } from '../stampede/StampedeGuard'
 import type {
@@ -20,6 +21,7 @@ import type { CacheWriteFence, CacheWriteKind } from './CacheStackLayerWriter'
 import type { CacheStackMaintenance } from './CacheStackMaintenance'
 import { planFreshReadPolicies, shouldStartBackgroundRefresh } from './CacheStackRuntimePolicy'
 import type { CircuitBreakerManager } from './CircuitBreakerManager'
+import type { FailureBackoff } from './FailureBackoff'
 import type { FetchRateLimiter } from './FetchRateLimiter'
 import { FetchRateLimitError } from './FetchRateLimiter'
 import type { MetricsCollector } from './MetricsCollector'
@@ -58,6 +60,7 @@ interface CacheStackReaderOptions {
   tagIndex: CacheTagIndex
   circuitBreakerManager: CircuitBreakerManager
   fetchRateLimiter: FetchRateLimiter
+  failureBackoff?: FailureBackoff
   stampedeGuard: StampedeGuard
   ttlResolver: TtlResolver
   logger: CacheLogger
@@ -174,8 +177,12 @@ export class CacheStackReader {
           this.createFetcherContext(normalizedKey, hit)
         )
       } catch (error) {
+        if (error instanceof CacheFailureBackoffError) {
+          if (resolveStoredValue(hit.stored).state === 'expired') throw error
+        } else {
+          this.options.metricsCollector.increment('refreshErrors')
+        }
         this.options.metricsCollector.increment('staleHits')
-        this.options.metricsCollector.increment('refreshErrors')
         this.options.logger.debug?.('stale-if-error', {
           key: normalizedKey,
           error: this.options.formatError(error)
@@ -386,8 +393,17 @@ export class CacheStackReader {
       if (this.options.isDisconnecting()) taskController.abort(this.disconnectError())
       signal.throwIfAborted()
 
-      const populate: SingleFlightWorker<T> = (lease) =>
-        this.fetchAndPopulate(key, fetcher, options, clearEpoch, keyEpoch, { ...fetcherContext, signal }, lease)
+      let workerFailed = false
+      let workerError: unknown
+      const populate: SingleFlightWorker<T> = async (lease) => {
+        try {
+          return await this.fetchAndPopulate(key, fetcher, options, clearEpoch, keyEpoch, { ...fetcherContext, signal }, lease)
+        } catch (error) {
+          workerFailed = true
+          workerError = error
+          throw error
+        }
+      }
       const fetchTask: SingleFlightWorker<T> = async (lease) => {
         signal.throwIfAborted()
         // A previous owner may have populated the cache before this acquisition.
@@ -419,6 +435,8 @@ export class CacheStackReader {
           // another origin fetch outside the coordinator.
           if (
             signal.aborted ||
+            error instanceof CacheFailureBackoffError ||
+            (this.options.failureBackoff && workerFailed && Object.is(error, workerError)) ||
             error instanceof SingleFlightLeaseLostError ||
             !this.options.isGracefulDegradationEnabled()
           ) {
@@ -492,6 +510,7 @@ export class CacheStackReader {
         this.options.metricsCollector.increment('hits')
         return hit.value
       }
+      if (this.options.failureBackoff) await this.options.failureBackoff.assertReady(key)
       const remainingMs = operationDeadline - Date.now()
       if (remainingMs <= 0) {
         break
@@ -529,28 +548,44 @@ export class CacheStackReader {
     signal.throwIfAborted()
     const circuitBreakerOptions = options?.circuitBreaker ?? this.options.circuitBreaker
     const breakerKey = this.resolveCircuitBreakerKey(key, circuitBreakerOptions)
+    const failureBackoff = this.options.failureBackoff
+    const rateLimit = options?.fetcherRateLimit ?? this.options.fetcherRateLimit
+    if (failureBackoff && rateLimit) await failureBackoff.assertReady(key)
     this.options.circuitBreakerManager.assertClosed(breakerKey, circuitBreakerOptions)
-    this.options.metricsCollector.increment('fetches')
+    if (!failureBackoff) this.options.metricsCollector.increment('fetches')
     const fetchStart = Date.now()
     let fetched: T
+    let backoffToken: string | undefined
 
     try {
-      fetched = await this.options.fetchRateLimiter.schedule(
-        options?.fetcherRateLimit ?? this.options.fetcherRateLimit,
-        { key, fetcher },
-        () => {
-          // The operation can be cancelled while queued in the rate limiter.
+      fetched = await this.options.fetchRateLimiter.schedule(rateLimit, { key, fetcher }, async () => {
+        const assertActive = () => {
           if (lease?.isActive() === false && !signal.aborted) {
             throw new SingleFlightLeaseLostError(`Single-flight lease no longer valid for key "${key}".`)
           }
           signal.throwIfAborted()
-          return fetcher(fetcherContext)
         }
-      )
+        assertActive()
+        if (failureBackoff) {
+          backoffToken = await failureBackoff.begin(key)
+          assertActive()
+          this.options.metricsCollector.increment('fetches')
+        }
+        return fetcher(fetcherContext)
+      })
       if (!signal.aborted && lease?.isActive() !== false) this.options.circuitBreakerManager.recordSuccess(breakerKey)
       this.options.logger.debug?.('fetch', { key, durationMs: Date.now() - fetchStart })
     } catch (error) {
-      if (!signal.aborted && lease?.isActive() !== false && !(error instanceof FetchRateLimitError)) {
+      if (
+        !signal.aborted && lease?.isActive() !== false &&
+        !(error instanceof FetchRateLimitError) && !(error instanceof CacheFailureBackoffError)
+      ) {
+        if (
+          failureBackoff && backoffToken &&
+          !this.options.maintenance.isWriteOutdated(key, expectedClearEpoch, expectedKeyEpoch)
+        ) {
+          await failureBackoff.record(key, backoffToken)
+        }
         this.options.recordCircuitFailure(key, breakerKey, circuitBreakerOptions, error)
       }
       throw error
@@ -675,7 +710,7 @@ export class CacheStackReader {
       try {
         await this.fetchWithGuards(key, fetcher, options, clearEpoch, keyEpoch, false, fetcherContext, controller)
       } catch (error) {
-        if (this.options.isDisconnecting() || (timeoutError && controller.signal.reason === timeoutError)) return
+        if (error instanceof CacheFailureBackoffError || this.options.isDisconnecting() || (timeoutError && controller.signal.reason === timeoutError)) return
         this.options.metricsCollector.increment('refreshErrors')
         this.options.logger.warn?.('background-refresh-error', {
           key,
