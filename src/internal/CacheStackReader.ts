@@ -364,18 +364,9 @@ export class CacheStackReader {
   ): Promise<T | undefined> {
     const clearEpoch = expectedClearEpoch ?? this.options.maintenance.currentClearEpoch()
     const keyEpoch = expectedKeyEpoch ?? this.options.maintenance.currentKeyEpoch(key)
-    const fetchTask = async (): Promise<T | undefined> => {
-      const shouldRecheckFreshLayers = !(initialMissConfirmed && this.options.singleFlightCoordinator)
-      if (shouldRecheckFreshLayers) {
-        const secondHit = await this.readFromLayers<T>(key, options, 'fresh-only')
-        if (secondHit.found) {
-          this.options.metricsCollector.increment('hits')
-          return secondHit.value
-        }
-      }
-
-      return this.fetchAndPopulate(key, fetcher, options, clearEpoch, keyEpoch, fetcherContext)
-    }
+    // A previous owner can populate the cache after our miss but before we
+    // acquire the lock. Recheck from the worker, not before lock acquisition.
+    const fetchTask = () => this.fetchOnFreshMiss(key, fetcher, options, clearEpoch, keyEpoch, fetcherContext)
 
     const singleFlightTask = async (): Promise<T | undefined> => {
       if (!this.options.singleFlightCoordinator) {
@@ -404,7 +395,9 @@ export class CacheStackReader {
           degraded: true,
           error: this.options.formatError(error)
         })
-        return fetchTask()
+        return initialMissConfirmed
+          ? this.fetchAndPopulate(key, fetcher, options, clearEpoch, keyEpoch, fetcherContext)
+          : fetchTask()
       }
     }
 
@@ -459,7 +452,7 @@ export class CacheStackReader {
     return this.options.singleFlightCoordinator.execute(
       key,
       this.resolveSingleFlightOptions(),
-      () => this.fetchAndPopulate(key, fetcher, options, expectedClearEpoch, expectedKeyEpoch, fetcherContext),
+      () => this.fetchOnFreshMiss(key, fetcher, options, expectedClearEpoch, expectedKeyEpoch, fetcherContext),
       () =>
         this.waitForFreshValue(
           key,
@@ -477,6 +470,23 @@ export class CacheStackReader {
   private jitterSingleFlightPoll(delayMs: number): number {
     const jitterRange = delayMs * SINGLE_FLIGHT_BACKOFF_JITTER
     return Math.max(1, Math.round(delayMs - jitterRange + Math.random() * jitterRange * 2))
+  }
+
+  private async fetchOnFreshMiss<T>(
+    key: string,
+    fetcher: CacheFetcher<T>,
+    options: CacheGetOptions | undefined,
+    expectedClearEpoch: number | undefined,
+    expectedKeyEpoch: number | undefined,
+    fetcherContext: CacheFetcherContext<T>
+  ): Promise<T | undefined> {
+    const hit = await this.readFromLayers<T>(key, options, 'fresh-only')
+    if (hit.found) {
+      this.options.metricsCollector.increment('hits')
+      return hit.value
+    }
+
+    return this.fetchAndPopulate(key, fetcher, options, expectedClearEpoch, expectedKeyEpoch, fetcherContext)
   }
 
   private async fetchAndPopulate<T>(
