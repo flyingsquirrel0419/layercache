@@ -280,6 +280,7 @@ export class RedisLayer implements CacheLayer {
     const payload = await this.runCommand(`get(${this.displayKey(key)})`, () => this.client.getBuffer(normalizedKey))
     return {
       existed: payload !== null,
+      stored: payload === null ? null : await this.deserializeOrDelete(key, payload, false),
       deleteIfUnchanged: async () => {
         const result = await this.runCommand(`delete-if-unchanged(${this.displayKey(key)})`, () =>
           this.client.eval(DELETE_IF_UNCHANGED_SCRIPT, 1, normalizedKey, payload === null ? '0' : '1', payload ?? '')

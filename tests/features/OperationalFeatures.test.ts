@@ -1,6 +1,7 @@
 import type Redis from 'ioredis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CacheStack } from '../../src/CacheStack'
+import { captureConditionalDelete } from '../../src/internal/ConditionalCacheDelete'
 import { createStoredValueEnvelope } from '../../src/internal/StoredValue'
 import * as TtlResolverModule from '../../src/internal/TtlResolver'
 import { MemoryLayer } from '../../src/layers/MemoryLayer'
@@ -565,6 +566,48 @@ describe('operational features', () => {
       await cache.disconnect()
     }
   })
+
+  it.each([
+    [false, 'replacement'],
+    [true, 'replacement'],
+    [true, 'old']
+  ])(
+    'preserves a Redis value replaced before the eviction snapshot (memory layer: %s, replacement: %s)',
+    async (useMemory, replacement) => {
+      const redis = createEvictionTestRedis()
+      const shared = new RedisLayer({ client: redis, prefix: 'cache:eviction-before-snapshot:' })
+      const capture = shared[captureConditionalDelete].bind(shared)
+      const bus = new InMemoryInvalidationBus()
+      const publish = vi.spyOn(bus, 'publish')
+      const cacheA = new CacheStack(useMemory ? [new MemoryLayer(), shared] : [shared], { invalidationBus: bus })
+      const cacheB = new CacheStack([shared])
+      const originError = new Error('404: outdated value')
+      const fetcher = vi.fn(async () => {
+        throw originError
+      })
+      const clock = vi.spyOn(Date, 'now')
+      const now = Date.now()
+      try {
+        clock.mockReturnValue(now)
+        await cacheA.set('item', 'old', { ttl: 1_000, staleIfError: 60_000 })
+        clock.mockReturnValue(now + 1_001)
+        vi.spyOn(shared, captureConditionalDelete).mockImplementationOnce(async (key) => {
+          await cacheB.set(key, replacement, { ttl: 60_000 })
+          return capture(key)
+        })
+
+        await expect(cacheA.get('item', fetcher, { evictOnError: () => true })).rejects.toBe(originError)
+        expect(fetcher).toHaveBeenCalledWith(expect.objectContaining({ currentValue: 'old' }))
+        expect(fetcher.mock.calls[0]).not.toEqual([expect.objectContaining({ evictionBaseline: expect.anything() })])
+        await expect(shared.get('item')).resolves.toBe(replacement)
+        expect(publish).not.toHaveBeenCalledWith(expect.objectContaining({ operation: 'delete' }))
+      } finally {
+        clock.mockRestore()
+        await cacheA.disconnect()
+        await cacheB.disconnect()
+      }
+    }
+  )
 
   it('preserves a new Redis value even when the writer wins immediately before the compare-and-delete', async () => {
     let raceRedisDelete: (() => Promise<void>) | undefined

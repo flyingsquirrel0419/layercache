@@ -889,9 +889,10 @@ await cache.get('item:123', fetchItem, {
 A stale-while-revalidate read can still return the old value before the
 background fetch finishes. Once that fetch invalidates the key, later reads
 miss. As with the fetcher itself, a deduplicated fetch uses the policy from
-the operation that runs it. Layers are checked for replacement values before
-deletion. Redis verifies and deletes the original bytes atomically at each key;
-explicitly local layers use the local write queue. An unavailable layer or a
+the operation that runs it. Eviction is skipped if any populated layer no longer
+matches the stored entry seen by the fetcher. Layers with different stored metadata
+may therefore retain the entry even if their decoded values match. Redis verifies
+and deletes the sampled bytes atomically; explicitly local layers use the local write queue. An unavailable layer or a
 shared backend without conditional deletion, such as Memcached, prevents full invalidation;
 the caller still gets the original error. There is no transaction spanning
 multiple cache backends.

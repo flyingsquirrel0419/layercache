@@ -40,7 +40,9 @@ const SINGLE_FLIGHT_BACKOFF_FACTOR = 2
 const SINGLE_FLIGHT_BACKOFF_JITTER = 0.2
 const SINGLE_FLIGHT_MAX_POLL_MS = 1_000
 
-export type FetcherMetadata<T> = Omit<CacheFetcherContext<T>, 'signal'>
+export type FetcherMetadata<T> = Omit<CacheFetcherContext<T>, 'signal'> & {
+  evictionBaseline?: { stored: unknown }
+}
 
 type ReadMode = 'allow-stale' | 'fresh-only'
 type SingleFlightWorker<T> = (lease?: CacheSingleFlightLease) => Promise<T | undefined>
@@ -173,7 +175,12 @@ export class CacheStackReader {
         this.options.metricsCollector.increment('staleHits')
         this.options.emit('stale-serve', { key: normalizedKey, state: hit.state, layer: hit.layerName })
         if (fetcher) {
-          this.scheduleBackgroundRefresh(normalizedKey, fetcher, options, this.createFetcherContext(normalizedKey, hit))
+          this.scheduleBackgroundRefresh(
+            normalizedKey,
+            fetcher,
+            options,
+            this.createFetcherContext(normalizedKey, hit, options)
+          )
         }
         return hit.value
       }
@@ -193,7 +200,7 @@ export class CacheStackReader {
           operationFence.clearEpoch,
           operationFence.keyEpoch,
           false,
-          this.createFetcherContext(normalizedKey, hit)
+          this.createFetcherContext(normalizedKey, hit, options)
         )
       } catch (error) {
         if (error instanceof CacheFailureBackoffError) {
@@ -420,6 +427,7 @@ export class CacheStackReader {
 
       let workerFailed = false
       let workerError: unknown
+      const { evictionBaseline, ...publicFetcherMetadata } = fetcherContext
       const populate: SingleFlightWorker<T> = async (lease) => {
         try {
           return await this.fetchAndPopulate(
@@ -428,8 +436,9 @@ export class CacheStackReader {
             options,
             clearEpoch,
             keyEpoch,
-            { ...fetcherContext, signal },
-            lease
+            { ...publicFetcherMetadata, signal },
+            lease,
+            evictionBaseline
           )
         } catch (error) {
           workerFailed = true
@@ -582,7 +591,8 @@ export class CacheStackReader {
     expectedClearEpoch: number,
     expectedKeyEpoch: number,
     fetcherContext: CacheFetcherContext<T>,
-    lease?: CacheSingleFlightLease
+    lease?: CacheSingleFlightLease,
+    evictionBaseline?: { stored: unknown }
   ): Promise<T | undefined> {
     const { signal } = fetcherContext
     signal.throwIfAborted()
@@ -615,8 +625,8 @@ export class CacheStackReader {
           assertActive()
           this.options.metricsCollector.increment('fetches')
         }
-        if (evictionPredicate && fetcherContext.state !== 'miss') {
-          snapshot = await this.readEvictionSnapshot(key)
+        if (evictionPredicate && evictionBaseline) {
+          snapshot = await this.readEvictionSnapshot(key, evictionBaseline.stored)
           assertActive()
         }
         try {
@@ -741,7 +751,7 @@ export class CacheStackReader {
     }
   }
 
-  private async readEvictionSnapshot(key: string): Promise<EvictionSnapshot | undefined> {
+  private async readEvictionSnapshot(key: string, observed: unknown): Promise<EvictionSnapshot | undefined> {
     const layers = this.options.layers
     if (layers.some((layer) => this.options.shouldSkipLayer(layer))) return undefined
 
@@ -764,6 +774,16 @@ export class CacheStackReader {
           }
         })
       )
+      // The bytes in a compare-and-delete may already be from a replacement
+      // inserted after the original read. Do not evict or publish a delete
+      // unless every nonempty layer still matches the entry seen by the fetcher.
+      if (
+        snapshot.locals.some(({ stored }) => stored !== null && !sameStoredEntry(observed, stored)) ||
+        snapshot.shared.some(
+          ({ existed, stored }) => existed && (stored === null || !sameStoredEntry(observed, stored))
+        )
+      )
+        return undefined
       return snapshot
     } catch (error) {
       this.options.logger.warn?.('evictOnError-snapshot-error', { key, error: this.options.formatError(error) })
@@ -940,16 +960,26 @@ export class CacheStackReader {
     }
 
     if (fetcher && plan.shouldScheduleBackgroundRefresh) {
-      this.options.scheduleBackgroundRefreshDispatch(key, fetcher, options, this.createFetcherContext(key, hit))
+      this.options.scheduleBackgroundRefreshDispatch(
+        key,
+        fetcher,
+        options,
+        this.createFetcherContext(key, hit, options)
+      )
     }
   }
 
-  private createFetcherContext<T>(key: string, hit: Extract<ReadHit<T>, { found: true }>): FetcherMetadata<T> {
+  private createFetcherContext<T>(
+    key: string,
+    hit: Extract<ReadHit<T>, { found: true }>,
+    options?: CacheGetOptions
+  ): FetcherMetadata<T> {
     return {
       key,
       currentValue: hit.value,
       state: hit.state,
-      layer: hit.layerName
+      layer: hit.layerName,
+      ...(options?.evictOnError && { evictionBaseline: { stored: hit.stored } })
     }
   }
 
