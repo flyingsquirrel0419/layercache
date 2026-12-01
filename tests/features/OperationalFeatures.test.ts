@@ -1,6 +1,7 @@
 import type Redis from 'ioredis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CacheStack } from '../../src/CacheStack'
+import { createStoredValueEnvelope } from '../../src/internal/StoredValue'
 import * as TtlResolverModule from '../../src/internal/TtlResolver'
 import { MemoryLayer } from '../../src/layers/MemoryLayer'
 import { RedisLayer } from '../../src/layers/RedisLayer'
@@ -95,6 +96,8 @@ class SharedCoordinator implements CacheSingleFlightCoordinator {
 class WaitThenWorkerCoordinator implements CacheSingleFlightCoordinator {
   calls = 0
 
+  constructor(private readonly beforeWorker?: () => Promise<void>) {}
+
   async execute<T>(
     _key: string,
     _options: CacheSingleFlightExecutionOptions,
@@ -102,7 +105,11 @@ class WaitThenWorkerCoordinator implements CacheSingleFlightCoordinator {
     waiter: () => Promise<T>
   ): Promise<T> {
     this.calls += 1
-    return this.calls === 1 ? waiter() : worker()
+    if (this.calls === 1) {
+      return waiter()
+    }
+    await this.beforeWorker?.()
+    return worker()
   }
 }
 
@@ -875,6 +882,59 @@ describe('operational features', () => {
     expect(cache.getMetrics().singleFlightWaits).toBe(1)
   })
 
+  it('returns a value stored between the initial miss and acquiring the distributed lock', async () => {
+    const redis = createTestRedis()
+    const ownerA = new RedisSingleFlightCoordinator({ client: redis, prefix: 'sf:late-hit' })
+    const ownerB = new RedisSingleFlightCoordinator({ client: redis, prefix: 'sf:late-hit' })
+    const layers = () => [
+      new MemoryLayer({ ttl: 60_000 }),
+      new RedisLayer({ client: redis, ttl: 60_000, prefix: 'cache:late-hit:' })
+    ]
+    const cacheA = new CacheStack(layers(), { singleFlightCoordinator: ownerA })
+    const fetcherA = vi.fn(async () => 'first-owner')
+    const fetcherB = vi.fn(async () => 'second-owner')
+    const cacheB = new CacheStack(layers(), {
+      singleFlightCoordinator: {
+        async execute(key, options, worker, waiter) {
+          // B has already missed. A now populates Redis and releases the lock
+          // before B attempts to acquire it, so B takes the worker path.
+          await cacheA.get(key, fetcherA)
+          return ownerB.execute(key, options, worker, waiter)
+        }
+      }
+    })
+
+    await expect(cacheB.get('user:1', fetcherB)).resolves.toBe('first-owner')
+
+    expect(fetcherA).toHaveBeenCalledTimes(1)
+    expect(fetcherB).not.toHaveBeenCalled()
+    expect(cacheB.getMetrics().singleFlightWaits).toBe(0)
+  })
+
+  it('returns a value stored between the last wait poll and acquiring the lock on retry', async () => {
+    vi.useFakeTimers()
+    try {
+      const fetcher = vi.fn(async () => 'duplicate-fetch')
+      const layer = new MemoryLayer({ ttl: 60_000 })
+      const coordinator = new WaitThenWorkerCoordinator(() => layer.set('user:1', 'late-hit'))
+      const cache = new CacheStack([layer], {
+        singleFlightCoordinator: coordinator,
+        singleFlightTimeoutMs: 20,
+        singleFlightPollMs: 5
+      })
+
+      const result = cache.get('user:1', fetcher)
+      await vi.advanceTimersByTimeAsync(20)
+
+      await expect(result).resolves.toBe('late-hit')
+      expect(coordinator.calls).toBe(2)
+      expect(cache.getMetrics().singleFlightWaits).toBe(1)
+      expect(fetcher).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('falls back to local fetching when the single-flight coordinator fails and graceful degradation is enabled', async () => {
     const fetcher = vi.fn(async () => 'fresh')
     const cache = new CacheStack([new MemoryLayer({ ttl: 60_000 })], {
@@ -884,6 +944,34 @@ describe('operational features', () => {
 
     await expect(cache.get('user:1', fetcher)).resolves.toBe('fresh')
     expect(fetcher).toHaveBeenCalledTimes(1)
+  })
+
+  it('rechecks a stale-if-error hit before refetching when the coordinator degrades', async () => {
+    const layer = new MemoryLayer({ ttl: 60_000 })
+    const fetcher = vi.fn(async () => 'unneeded-fetch')
+    const requestKey = 'user:1'
+    await layer.set(
+      requestKey,
+      createStoredValueEnvelope({
+        kind: 'value',
+        value: 'stale',
+        freshTtlMs: 1_000,
+        staleIfErrorMs: 60_000,
+        now: Date.now() - 2_000
+      })
+    )
+    const cache = new CacheStack([layer], {
+      gracefulDegradation: true,
+      singleFlightCoordinator: {
+        async execute(key) {
+          await layer.set(key, 'fresh-from-peer')
+          throw new Error('coordinator offline')
+        }
+      }
+    })
+
+    await expect(cache.get(requestKey, fetcher)).resolves.toBe('fresh-from-peer')
+    expect(fetcher).not.toHaveBeenCalled()
   })
 
   it('surfaces single-flight coordinator failures when graceful degradation is disabled', async () => {
@@ -896,10 +984,10 @@ describe('operational features', () => {
     expect(fetcher).not.toHaveBeenCalled()
   })
 
-  it('skips the second cache read on a coordinator-backed cold miss when the worker already owns the fetch', async () => {
+  it('rechecks the cache once on a coordinator-backed cold miss before fetching', async () => {
     let reads = 0
     const layer: CacheLayer = {
-      name: 'single-pass-read',
+      name: 'counted-read',
       get: async () => {
         reads += 1
         return null
@@ -916,7 +1004,7 @@ describe('operational features', () => {
     await expect(cache.get('user:1', fetcher)).resolves.toBe('fetched')
 
     expect(fetcher).toHaveBeenCalledTimes(1)
-    expect(reads).toBe(1)
+    expect(reads).toBe(2)
   })
 
   it('preserves local single-flight collapse for concurrent misses when a coordinator is configured', async () => {

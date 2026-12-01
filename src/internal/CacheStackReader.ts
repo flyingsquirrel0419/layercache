@@ -390,13 +390,12 @@ export class CacheStackReader {
         this.fetchAndPopulate(key, fetcher, options, clearEpoch, keyEpoch, { ...fetcherContext, signal }, lease)
       const fetchTask: SingleFlightWorker<T> = async (lease) => {
         signal.throwIfAborted()
-        const shouldRecheckFreshLayers = !(initialMissConfirmed && this.options.singleFlightCoordinator)
-        if (shouldRecheckFreshLayers) {
-          const secondHit = await this.readFromLayers<T>(key, options, 'fresh-only')
-          if (secondHit.found) {
-            this.options.metricsCollector.increment('hits')
-            return secondHit.value
-          }
+        // A previous owner may have populated the cache before this acquisition.
+        const secondHit = await this.readFromLayers<T>(key, options, 'fresh-only')
+        signal.throwIfAborted()
+        if (secondHit.found) {
+          this.options.metricsCollector.increment('hits')
+          return secondHit.value
         }
         return populate(lease)
       }
@@ -414,7 +413,7 @@ export class CacheStackReader {
             waiter
           )
         try {
-          return await execute(fetchTask, () => this.waitForFreshValue(key, signal, options, populate, execute))
+          return await execute(fetchTask, () => this.waitForFreshValue(key, signal, options, fetchTask, execute))
         } catch (error) {
           // A revoked lease or cancelled operation must not fall back to
           // another origin fetch outside the coordinator.
@@ -436,7 +435,7 @@ export class CacheStackReader {
             degraded: true,
             error: this.options.formatError(error)
           })
-          return await fetchTask()
+          return initialMissConfirmed ? await populate() : await fetchTask()
         }
       } finally {
         this.activeFetchControllers.delete(taskController)
