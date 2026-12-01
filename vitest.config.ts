@@ -12,6 +12,7 @@ const REAL_REDIS_MIRRORED_TESTS = [
   'tests/invalidation/RedisInvalidationBus.test.ts',
   'tests/invalidation/RedisTagIndex.test.ts',
   'tests/singleflight/RedisSingleFlightCoordinator.test.ts',
+  'tests/features/FailureBackoff.test.ts',
   'tests/features/GrowthFeatures.test.ts',
   'tests/features/OperationalFeatures.test.ts',
   'tests/integration/MultiLayerCache.test.ts'

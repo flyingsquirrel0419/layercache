@@ -368,6 +368,21 @@ export interface CacheSingleFlightCoordinator {
   ): Promise<T>
 }
 
+/** An active cooldown, or the current generation for an allowed origin attempt. */
+export type CacheFailureBackoffAttempt = { retryAfterMs: number } | { token: string }
+
+/** Shared per-key failure state. Operations on a key must be atomic. */
+export interface CacheFailureBackoffStore {
+  /** Return positive time remaining during cooldown, 0 otherwise. */
+  retryAfterMs(key: string): Promise<number>
+  /** Read a cooldown or reserve a token valid until clear or the first failure. */
+  beginAttempt(key: string): Promise<CacheFailureBackoffAttempt>
+  /** Start a cooldown only if token is still the current generation. */
+  recordFailure(key: string, token: string, durationMs: number): Promise<void>
+  /** Invalidate current attempts and drop any cooldown after a successful write. */
+  clear(key: string): Promise<void>
+}
+
 /** Global options for a `CacheStack` instance. */
 export interface CacheStackOptions {
   /** Logger instance, `true` for console debug logging, or `false`/omitted for quiet mode. */
@@ -404,6 +419,10 @@ export interface CacheStackOptions {
   staleWhileRevalidate?: number | LayerTtlMap
   /** Default stale-if-error window in milliseconds. */
   staleIfError?: number | LayerTtlMap
+  /** Milliseconds to suppress retries after a fetcher fails; requires failureBackoffStore. Off by default. */
+  failureBackoff?: number
+  /** Shared per-key state consulted for failure backoff. */
+  failureBackoffStore?: CacheFailureBackoffStore
   /** Default TTL jitter in milliseconds. */
   ttlJitter?: number | LayerTtlMap
   /** Default refresh-ahead threshold in milliseconds. */

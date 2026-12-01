@@ -661,6 +661,8 @@ class MyCustomLayer implements CacheLayer {
 | `negativeTtl` | `number \| LayerTtlMap` | - | Global TTL for negative cache entries |
 | `staleWhileRevalidate` | `number \| LayerTtlMap` | - | Global stale-while-revalidate window (milliseconds) |
 | `staleIfError` | `number \| LayerTtlMap` | - | Global stale-if-error window (milliseconds) |
+| `failureBackoff` | `number` | - | Suppress per-key origin retries for this many milliseconds after a fetcher fails (requires `failureBackoffStore`) |
+| `failureBackoffStore` | `CacheFailureBackoffStore` | - | Shared store for per-key failure backoff |
 | `ttlJitter` | `number \| LayerTtlMap` | - | Global TTL jitter (milliseconds) |
 | `refreshAhead` | `number \| LayerTtlMap` | - | Global refresh-ahead threshold (milliseconds) |
 | `adaptiveTtl` | `boolean \| AdaptiveTtlOptions` | - | Auto-ramp TTLs for hot keys |
@@ -743,6 +745,7 @@ await cache.get('user:1', fetchFromApi, {
 | `shouldCache` | `(value: T) => boolean` | Predicate to skip caching specific results |
 
 ---
+
 
 ## Invalidation Strategies
 
@@ -910,6 +913,42 @@ await cache.get('fragile-key', fetch, {
   circuitBreaker: { failureThreshold: 3, cooldownMs: 10_000 }
 })
 ```
+
+### Shared per-key fetch failure backoff
+
+Use the same Redis deployment and dedicated backoff prefix on every replica of
+a logical cache. If storing data and backoff in the same database, use a
+separate, nonempty data prefix so scans never include backoff entries. Leave this option off if you do not want shared backoff.
+
+```typescript
+import { CacheStack, MemoryLayer, RedisFailureBackoffStore, RedisLayer } from 'layercache'
+
+const cache = new CacheStack(
+  [new MemoryLayer(), new RedisLayer({ client: redis, prefix: 'catalog:data:' })],
+  {
+    staleIfError: 300_000,
+    failureBackoff: 10_000,
+    failureBackoffStore: new RedisFailureBackoffStore({ client: redis, prefix: 'catalog:backoff' })
+  }
+)
+```
+
+The first failure still surfaces the original error when no stale value is
+available. On subsequent attempts during cooldown, reads with a fetcher reuse
+an eligible stale value without calling the origin or throw
+`CacheFailureBackoffError` (with `retryAfterMs`) on a cold miss. Fresh hits and
+reads without a fetcher are unchanged. The cooldown does not extend any stale
+window or store the origin error message. Successful read-through writes,
+`set()`, and `mset()` clear it; deletes and invalidations do not reset it.
+A Redis failure or command timeout (1 second by default) disables backoff for
+the affected operation rather than failing the cache read or write.
+
+Backoff is per key, not a process-wide circuit breaker. Use a distributed
+single-flight coordinator as well if concurrent first attempts must be
+deduplicated. Overlapping fetch attempts cannot put a key back into cooldown
+after a completed write; their generation token expires after five minutes by
+default. For fetchers that legitimately take longer, tune the store's
+`attemptTtlMs` or leave the default to skip recording very late failures.
 
 ### Write Policies
 

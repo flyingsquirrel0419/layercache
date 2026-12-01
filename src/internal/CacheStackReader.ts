@@ -1,3 +1,4 @@
+import { CacheFailureBackoffError } from '../backoff/CacheFailureBackoffError'
 import type { StampedeGuard } from '../stampede/StampedeGuard'
 import type {
   CacheCircuitBreakerOptions,
@@ -18,6 +19,7 @@ import type { CacheWriteFence, CacheWriteKind } from './CacheStackLayerWriter'
 import type { CacheStackMaintenance } from './CacheStackMaintenance'
 import { planFreshReadPolicies, shouldStartBackgroundRefresh } from './CacheStackRuntimePolicy'
 import type { CircuitBreakerManager } from './CircuitBreakerManager'
+import type { FailureBackoff } from './FailureBackoff'
 import type { FetchRateLimiter } from './FetchRateLimiter'
 import { FetchRateLimitError } from './FetchRateLimiter'
 import type { MetricsCollector } from './MetricsCollector'
@@ -53,6 +55,7 @@ interface CacheStackReaderOptions {
   tagIndex: CacheTagIndex
   circuitBreakerManager: CircuitBreakerManager
   fetchRateLimiter: FetchRateLimiter
+  failureBackoff?: FailureBackoff
   stampedeGuard: StampedeGuard
   ttlResolver: TtlResolver
   logger: CacheLogger
@@ -168,8 +171,12 @@ export class CacheStackReader {
           this.createFetcherContext(normalizedKey, hit)
         )
       } catch (error) {
+        if (error instanceof CacheFailureBackoffError) {
+          if (resolveStoredValue(hit.stored).state === 'expired') throw error
+        } else {
+          this.options.metricsCollector.increment('refreshErrors')
+        }
         this.options.metricsCollector.increment('staleHits')
-        this.options.metricsCollector.increment('refreshErrors')
         this.options.logger.debug?.('stale-if-error', {
           key: normalizedKey,
           error: this.options.formatError(error)
@@ -364,8 +371,23 @@ export class CacheStackReader {
   ): Promise<T | undefined> {
     const clearEpoch = expectedClearEpoch ?? this.options.maintenance.currentClearEpoch()
     const keyEpoch = expectedKeyEpoch ?? this.options.maintenance.currentKeyEpoch(key)
+    // When enabled, recognize errors from worker execution separately from
+    // coordinator transport errors, so graceful degradation never refetches immediately.
+    let workerError: unknown
+    let workerFailed = false
+    const fetchAndPopulate = async (): Promise<T | undefined> => {
+      try {
+        return await this.fetchAndPopulate(key, fetcher, options, clearEpoch, keyEpoch, fetcherContext)
+      } catch (error) {
+        workerFailed = true
+        workerError = error
+        throw error
+      }
+    }
+
     const fetchTask = async (): Promise<T | undefined> => {
-      const shouldRecheckFreshLayers = !(initialMissConfirmed && this.options.singleFlightCoordinator)
+      const shouldRecheckFreshLayers =
+        this.options.failureBackoff || !(initialMissConfirmed && this.options.singleFlightCoordinator)
       if (shouldRecheckFreshLayers) {
         const secondHit = await this.readFromLayers<T>(key, options, 'fresh-only')
         if (secondHit.found) {
@@ -374,7 +396,7 @@ export class CacheStackReader {
         }
       }
 
-      return this.fetchAndPopulate(key, fetcher, options, clearEpoch, keyEpoch, fetcherContext)
+      return fetchAndPopulate()
     }
 
     const singleFlightTask = async (): Promise<T | undefined> => {
@@ -387,10 +409,14 @@ export class CacheStackReader {
           key,
           this.resolveSingleFlightOptions(),
           fetchTask,
-          () => this.waitForFreshValue(key, fetcher, options, clearEpoch, keyEpoch, fetcherContext)
+          () => this.waitForFreshValue(key, this.options.failureBackoff ? fetchTask : fetchAndPopulate, options)
         )
       } catch (error) {
-        if (!this.options.isGracefulDegradationEnabled()) {
+        if (
+          error instanceof CacheFailureBackoffError ||
+          (this.options.failureBackoff && workerFailed && Object.is(error, workerError)) ||
+          !this.options.isGracefulDegradationEnabled()
+        ) {
           throw error
         }
 
@@ -417,15 +443,8 @@ export class CacheStackReader {
 
   private async waitForFreshValue<T>(
     key: string,
-    fetcher: CacheFetcher<T>,
+    worker: () => Promise<T | undefined>,
     options?: CacheGetOptions,
-    expectedClearEpoch?: number,
-    expectedKeyEpoch?: number,
-    fetcherContext: CacheFetcherContext<T> = {
-      key,
-      currentValue: undefined,
-      state: 'miss'
-    },
     deadline?: number,
     coordinatorRetries = 0
   ): Promise<T | undefined> {
@@ -443,6 +462,7 @@ export class CacheStackReader {
         this.options.metricsCollector.increment('hits')
         return hit.value
       }
+      if (this.options.failureBackoff) await this.options.failureBackoff.assertReady(key)
       const remainingMs = operationDeadline - Date.now()
       if (remainingMs <= 0) {
         break
@@ -456,21 +476,8 @@ export class CacheStackReader {
       throw new Error(`Single-flight wait timed out after ${timeoutMs}ms for key "${key}".`)
     }
 
-    return this.options.singleFlightCoordinator.execute(
-      key,
-      this.resolveSingleFlightOptions(),
-      () => this.fetchAndPopulate(key, fetcher, options, expectedClearEpoch, expectedKeyEpoch, fetcherContext),
-      () =>
-        this.waitForFreshValue(
-          key,
-          fetcher,
-          options,
-          expectedClearEpoch,
-          expectedKeyEpoch,
-          fetcherContext,
-          operationDeadline,
-          coordinatorRetries + 1
-        )
+    return this.options.singleFlightCoordinator.execute(key, this.resolveSingleFlightOptions(), worker, () =>
+      this.waitForFreshValue(key, worker, options, operationDeadline, coordinatorRetries + 1)
     )
   }
 
@@ -493,21 +500,35 @@ export class CacheStackReader {
   ): Promise<T | undefined> {
     const circuitBreakerOptions = options?.circuitBreaker ?? this.options.circuitBreaker
     const breakerKey = this.resolveCircuitBreakerKey(key, circuitBreakerOptions)
+    const failureBackoff = this.options.failureBackoff
+    const rateLimit = options?.fetcherRateLimit ?? this.options.fetcherRateLimit
+    if (failureBackoff && rateLimit) await failureBackoff.assertReady(key)
     this.options.circuitBreakerManager.assertClosed(breakerKey, circuitBreakerOptions)
-    this.options.metricsCollector.increment('fetches')
+    if (!failureBackoff) this.options.metricsCollector.increment('fetches')
     const fetchStart = Date.now()
     let fetched: T
+    let backoffToken: string | undefined
 
     try {
-      fetched = await this.options.fetchRateLimiter.schedule(
-        options?.fetcherRateLimit ?? this.options.fetcherRateLimit,
-        { key, fetcher },
-        () => fetcher(fetcherContext)
-      )
+      fetched = await this.options.fetchRateLimiter.schedule(rateLimit, { key, fetcher }, async () => {
+        if (failureBackoff) {
+          // Re-check at actual admission, not just before joining a rate-limited queue.
+          backoffToken = await failureBackoff.begin(key)
+          this.options.metricsCollector.increment('fetches')
+        }
+        return fetcher(fetcherContext)
+      })
       this.options.circuitBreakerManager.recordSuccess(breakerKey)
       this.options.logger.debug?.('fetch', { key, durationMs: Date.now() - fetchStart })
     } catch (error) {
-      if (!(error instanceof FetchRateLimitError)) {
+      if (!(error instanceof FetchRateLimitError) && !(error instanceof CacheFailureBackoffError)) {
+        if (
+          failureBackoff &&
+          backoffToken &&
+          !this.options.maintenance.isWriteOutdated(key, expectedClearEpoch, expectedKeyEpoch)
+        ) {
+          await failureBackoff.record(key, backoffToken)
+        }
         this.options.recordCircuitFailure(key, breakerKey, circuitBreakerOptions, error)
       }
       throw error
@@ -622,7 +643,7 @@ export class CacheStackReader {
         if (this.backgroundRefreshAbort.get(key)) return
         await this.runBackgroundRefresh(key, fetcher, options, clearEpoch, keyEpoch, fetcherContext)
       } catch (error) {
-        if (this.backgroundRefreshAbort.get(key)) return
+        if (this.backgroundRefreshAbort.get(key) || error instanceof CacheFailureBackoffError) return
         this.options.metricsCollector.increment('refreshErrors')
         this.options.logger.warn?.('background-refresh-error', {
           key,
