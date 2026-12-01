@@ -1,13 +1,13 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
-import type Redis from 'ioredis'
+import type { Cluster, Redis } from 'ioredis'
 import { sanitizeStructuredData } from '../internal/StructuredDataSanitizer'
 import type { CacheLogger, InvalidationBus, InvalidationMessage } from '../types'
 
 interface RedisInvalidationBusOptions {
   /** Redis client used to publish invalidation messages. */
-  publisher: Redis
+  publisher: Redis | Cluster
   /** Redis client used for subscriptions. Defaults to `publisher.duplicate()`. */
-  subscriber?: Redis
+  subscriber?: Redis | Cluster
   /** Pub/sub channel name. Defaults to `layercache:invalidation`. */
   channel?: string
   /**
@@ -39,8 +39,8 @@ interface SignedInvalidationEnvelope {
  */
 export class RedisInvalidationBus implements InvalidationBus {
   private readonly channel: string
-  private readonly publisher: Redis
-  private readonly subscriber: Redis
+  private readonly publisher: Redis | Cluster
+  private readonly subscriber: Redis | Cluster
   private readonly logger?: CacheLogger
   private readonly signingKey?: Buffer
   private readonly handlers = new Set<(message: InvalidationMessage) => Promise<void> | void>()

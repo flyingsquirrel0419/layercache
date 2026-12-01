@@ -96,3 +96,19 @@ test("docs are configured for GitHub Pages deployment", async () => {
   assert.match(config, /GITHUB_PAGES/);
   assert.match(config, /\/layercache\//);
 });
+
+test("unreleased docs match Cluster, guarded fetches, and selective expiry", async () => {
+  const [api, distributed, migration] = await Promise.all([
+    readDoc("content/docs/api.mdx"),
+    readDoc("content/docs/distributed.mdx"),
+    readDoc("content/docs/migration.mdx"),
+  ]);
+  assert.match(api, /cache\.expireByKey<T>\(key, \{ when, hard \}\)/);
+  assert.match(api, /Per-Operation Options[\s\S]*?\| `evictOnError`/);
+  assert.match(api, /RedisFailureBackoffStore/);
+  assert.match(distributed, /## Redis Cluster/);
+  assert.match(distributed, /separate standalone \(or Sentinel-backed\)/);
+  assert.match(distributed, /aborts the fetcher's signal/);
+  assert.match(migration, /3-second lease[\s\S]*?60-second maximum hold/);
+  assert.doesNotMatch(api, /singleFlightRenewIntervalMs: 10_000/);
+});

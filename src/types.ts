@@ -119,7 +119,22 @@ export interface CacheWriteOptions extends CacheEntryWriteOptions {
 }
 
 /** Options accepted by read-through `get()` operations. */
-export interface CacheGetOptions extends CacheWriteOptions {}
+export interface CacheGetOptions extends CacheWriteOptions {
+  /** Override the stack's fetch-failure cooldown in milliseconds; requires its shared backoff store. */
+  failureBackoff?: number
+  /**
+   * Return true for fetcher errors that make a cached value unusable (for
+   * example, a 404). Evicts the entry and rejects instead of serving stale.
+   * Also applies to background refreshes.
+   */
+  evictOnError?: (error: unknown) => boolean
+}
+
+/** Options for exact-key deletion or invalidation. */
+export interface CacheDeleteOptions {
+  /** Clear the failure cooldown and invalidate older attempts for this key. Defaults to false. */
+  resetFailureBackoff?: boolean
+}
 
 /** Metadata passed to a read-through fetcher. */
 export interface CacheFetcherContext<T = unknown> {
@@ -127,6 +142,8 @@ export interface CacheFetcherContext<T = unknown> {
   key: string
   /** Existing stale value, when a refresh is triggered from stale state. */
   currentValue: T | undefined
+  /** Cancels this shared fetch when the cache no longer needs its result. */
+  signal: AbortSignal
   /** Cache state that caused the fetcher to run. */
   state: 'miss' | 'fresh' | 'stale-while-revalidate' | 'stale-if-error'
   /** Layer that supplied the existing value, when available. */
@@ -156,6 +173,17 @@ export interface CacheMSetEntry<T> {
   options?: CacheWriteOptions
 }
 
+/** Options for compare-and-set expiration of an exact key. */
+export interface CacheExpireOptions<T> {
+  /** Check each layer's current value. A false result leaves that copy unchanged. */
+  when?: (value: T) => boolean | Promise<boolean>
+  /** Prevent stale reads as well as fresh reads by deleting the matching copy. */
+  hard?: boolean
+}
+
+/** Conditional update for a raw layer entry. A null result skips the update. */
+export type CacheLayerEntryMutation = { kind: 'replace'; value: unknown } | { kind: 'delete' } | null
+
 /** Interface that all cache backend implementations must satisfy. */
 export interface CacheLayer {
   /** Human-readable unique layer name used for metrics and per-layer options. */
@@ -174,6 +202,14 @@ export interface CacheLayer {
    * stale windows, and negative-cache markers consistently.
    */
   getMany?<T>(keys: string[]): Promise<Array<T | null>>
+  /**
+   * Read the current entry, run the transform, and apply it only if the observed
+   * entry is still current. Replacements preserve the backend's existing TTL.
+   */
+  mutateEntryIfUnchanged?(
+    key: string,
+    transform: (stored: unknown) => CacheLayerEntryMutation | Promise<CacheLayerEntryMutation>
+  ): Promise<boolean>
   /** Bulk write entries; implementations may use this as an optimized fast path. */
   setMany?(entries: CacheLayerSetManyEntry[]): Promise<void>
   /** Store a raw value for `ttl` milliseconds, or without expiry when omitted. */
@@ -353,8 +389,18 @@ export interface CacheSingleFlightExecutionOptions {
   waitTimeoutMs: number
   /** Poll interval in milliseconds for waiters. */
   pollIntervalMs: number
+  /** Maximum Redis lock hold in milliseconds, including renewals. Defaults to 60 seconds. */
+  maxHoldMs?: number
   /** Optional interval in milliseconds for renewing a worker lock lease. */
   renewIntervalMs?: number
+}
+
+/** Lease information a coordinator may provide to its worker. */
+export interface CacheSingleFlightLease {
+  /** Whether the coordinator still considers this lease valid. */
+  isActive(): boolean
+  /** Aborted when the coordinator can no longer guarantee it holds the lease. */
+  signal?: AbortSignal
 }
 
 /** Coordinator that deduplicates fetchers across processes. */
@@ -363,9 +409,24 @@ export interface CacheSingleFlightCoordinator {
   execute<T>(
     key: string,
     options: CacheSingleFlightExecutionOptions,
-    worker: () => Promise<T>,
+    worker: (lease?: CacheSingleFlightLease) => Promise<T>,
     waiter: () => Promise<T>
   ): Promise<T>
+}
+
+/** An active cooldown, or the current generation for an allowed origin attempt. */
+export type CacheFailureBackoffAttempt = { retryAfterMs: number } | { token: string }
+
+/** Shared per-key failure state. Operations on a key must be atomic. */
+export interface CacheFailureBackoffStore {
+  /** Return positive time remaining during cooldown, 0 otherwise. */
+  retryAfterMs(key: string): Promise<number>
+  /** Read a cooldown or reserve a token valid until clear or the first failure. */
+  beginAttempt(key: string): Promise<CacheFailureBackoffAttempt>
+  /** Start a cooldown only if token is still the current generation. */
+  recordFailure(key: string, token: string, durationMs: number): Promise<void>
+  /** Invalidate current attempts and drop any cooldown after a successful write or explicit reset. */
+  clear(key: string): Promise<void>
 }
 
 /** Global options for a `CacheStack` instance. */
@@ -404,6 +465,10 @@ export interface CacheStackOptions {
   staleWhileRevalidate?: number | LayerTtlMap
   /** Default stale-if-error window in milliseconds. */
   staleIfError?: number | LayerTtlMap
+  /** Milliseconds to suppress retries after a fetcher fails; requires failureBackoffStore. Off by default. */
+  failureBackoff?: number
+  /** Shared per-key state consulted for failure backoff. */
+  failureBackoffStore?: CacheFailureBackoffStore
   /** Default TTL jitter in milliseconds. */
   ttlJitter?: number | LayerTtlMap
   /** Default refresh-ahead threshold in milliseconds. */
@@ -430,6 +495,8 @@ export interface CacheStackOptions {
   singleFlightCoordinator?: CacheSingleFlightCoordinator
   /** Distributed single-flight lock lease in milliseconds. */
   singleFlightLeaseMs?: number
+  /** Absolute maximum Redis single-flight hold including renewals. Defaults to 60 seconds. */
+  singleFlightMaxHoldMs?: number
   /** Maximum milliseconds waiters poll for distributed single-flight completion. */
   singleFlightTimeoutMs?: number
   /** Poll interval in milliseconds for distributed single-flight waiters. */

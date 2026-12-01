@@ -435,6 +435,8 @@ const cache = new CacheStack(
 )
 ```
 
+For sharded storage, use a single [Redis Cluster layer](./docs/api.md#redis-cluster) with an optional in-memory layer above it.
+
 </details>
 
 ---

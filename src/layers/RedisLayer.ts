@@ -1,21 +1,44 @@
 import { Readable, type Transform } from 'node:stream'
 import { promisify } from 'node:util'
 import { brotliCompress, createBrotliDecompress, createGunzip, gzip } from 'node:zlib'
-import type Redis from 'ioredis'
+import type { Cluster, Redis } from 'ioredis'
+import { type ConditionalCacheDelete, captureConditionalDelete } from '../internal/ConditionalCacheDelete'
 import { unwrapStoredValue } from '../internal/StoredValue'
 import { JsonSerializer } from '../serialization/JsonSerializer'
-import type { CacheLayer, CacheLayerSetManyEntry, CacheSerializer } from '../types'
+import type { CacheLayer, CacheLayerEntryMutation, CacheLayerSetManyEntry, CacheSerializer } from '../types'
 
 type CompressionAlgorithm = 'gzip' | 'brotli'
 
 const BATCH_DELETE_SIZE = 500
+const CLUSTER_BATCH_SIZE = 64
+type RedisClient = Redis | Cluster
+type RedisPrimary = Pick<Redis, 'dbsize' | 'ping' | 'scan'>
+
+const DELETE_IF_UNCHANGED_SCRIPT = `
+local current = redis.call("GET", KEYS[1])
+if not current then return 1 end
+if ARGV[1] ~= "1" or current ~= ARGV[2] then return 0 end
+redis.call("DEL", KEYS[1])
+return 1
+`
+
+// Compare the original binary payload, not a re-serialization of the decoded value.
+const MUTATE_IF_UNCHANGED = `
+local current = redis.call('GET', KEYS[1])
+if current == false or current ~= ARGV[1] then return 0 end
+if ARGV[2] == 'delete' then
+  return redis.call('DEL', KEYS[1])
+end
+redis.call('SET', KEYS[1], ARGV[3], 'KEEPTTL')
+return 1
+`
 
 const gzipAsync = promisify(gzip)
 const brotliCompressAsync = promisify(brotliCompress)
 
 interface RedisLayerOptions {
-  /** ioredis client used for all Redis commands. */
-  client: Redis
+  /** Standalone, Sentinel-backed, or Cluster ioredis client. */
+  client: RedisClient
   /** Default TTL in milliseconds for writes that do not provide an explicit TTL. */
   ttl?: number
   /** Layer name used for metrics and per-layer TTL maps. Defaults to `redis`. */
@@ -58,7 +81,8 @@ export class RedisLayer implements CacheLayer {
   readonly defaultTtl?: number
   readonly isLocal = false
 
-  private readonly client: Redis
+  private readonly client: RedisClient
+  private readonly cluster?: Cluster
   private readonly serializers: CacheSerializer[]
   private readonly prefix: string
   private readonly allowUnprefixedClear: boolean
@@ -76,6 +100,12 @@ export class RedisLayer implements CacheLayer {
    */
   constructor(options: RedisLayerOptions) {
     this.client = options.client
+    if ('nodes' in this.client && typeof this.client.nodes === 'function') {
+      this.cluster = this.client
+      if (this.cluster.options.keyPrefix || this.cluster.options.redisOptions?.keyPrefix) {
+        throw new Error('RedisLayer with ioredis.Cluster requires the layer prefix instead of ioredis keyPrefix.')
+      }
+    }
     this.defaultTtl = options.ttl
     this.name = options.name ?? 'redis'
     this.serializers = Array.isArray(options.serializer)
@@ -116,9 +146,37 @@ export class RedisLayer implements CacheLayer {
     return this.deserializeOrDelete(key, payload)
   }
 
-  /**
-   * Reads many raw entries from Redis using a pipeline.
-   */
+  /** Applies a mutation only if the Redis payload still matches the snapshot. */
+  async mutateEntryIfUnchanged(
+    key: string,
+    transform: (stored: unknown) => CacheLayerEntryMutation | Promise<CacheLayerEntryMutation>
+  ): Promise<boolean> {
+    this.validateKey(key)
+    const redisKey = this.withPrefix(key)
+    const payload = await this.runCommand(`get(${this.displayKey(key)})`, () => this.client.getBuffer(redisKey))
+    if (payload === null) {
+      return false
+    }
+
+    // Reading for comparison must not rewrite a fallback encoding or delete corrupt data.
+    const stored = await this.deserializeOrDelete(key, payload, false)
+    if (stored === null) {
+      return false
+    }
+
+    const mutation = await transform(stored)
+    if (!mutation) {
+      return false
+    }
+    const replacement =
+      mutation.kind === 'replace' ? await this.encodePayload(this.primarySerializer().serialize(mutation.value)) : ''
+    const result = await this.runCommand(`mutateIfUnchanged(${this.displayKey(key)})`, () =>
+      this.client.eval(MUTATE_IF_UNCHANGED, 1, redisKey, payload, mutation.kind, replacement)
+    )
+    return result === 1
+  }
+
+  /** Reads many raw entries, preserving the requested key order. */
   async getMany<T>(keys: string[]): Promise<Array<T | null>> {
     if (keys.length === 0) {
       return []
@@ -126,6 +184,11 @@ export class RedisLayer implements CacheLayer {
 
     for (const key of keys) {
       this.validateKey(key)
+    }
+
+    if (this.cluster) {
+      // Let ioredis route each command by slot, including retries on MOVED/ASK.
+      return this.runClusterBatches(keys, (key) => this.getEntry<T>(key))
     }
 
     const pipeline = this.client.pipeline()
@@ -150,9 +213,7 @@ export class RedisLayer implements CacheLayer {
     )
   }
 
-  /**
-   * Writes many entries to Redis using a pipeline.
-   */
+  /** Writes a batch; not atomic across keys or slots. */
   async setMany(entries: CacheLayerSetManyEntry[]): Promise<void> {
     if (entries.length === 0) {
       return
@@ -160,6 +221,15 @@ export class RedisLayer implements CacheLayer {
 
     for (const entry of entries) {
       this.validateKey(entry.key)
+    }
+
+    if (this.cluster) {
+      const latestByKey = new Map(entries.map((entry) => [entry.key, entry]))
+      // Match pipeline behavior: no explicit TTL in setMany means no expiry.
+      await this.runClusterBatches([...latestByKey.values()], (entry) =>
+        this.set(entry.key, entry.value, entry.ttl ?? 0)
+      )
+      return
     }
 
     const pipeline = this.client.pipeline()
@@ -204,6 +274,22 @@ export class RedisLayer implements CacheLayer {
     await this.runCommand(`delete(${this.displayKey(key)})`, () => this.client.del(this.withPrefix(key)))
   }
 
+  async [captureConditionalDelete](key: string): Promise<ConditionalCacheDelete> {
+    this.validateKey(key)
+    const normalizedKey = this.withPrefix(key)
+    const payload = await this.runCommand(`get(${this.displayKey(key)})`, () => this.client.getBuffer(normalizedKey))
+    return {
+      existed: payload !== null,
+      stored: payload === null ? null : await this.deserializeOrDelete(key, payload, false),
+      deleteIfUnchanged: async () => {
+        const result = await this.runCommand(`delete-if-unchanged(${this.displayKey(key)})`, () =>
+          this.client.eval(DELETE_IF_UNCHANGED_SCRIPT, 1, normalizedKey, payload === null ? '0' : '1', payload ?? '')
+        )
+        return result === 1
+      }
+    }
+  }
+
   /**
    * Deletes multiple keys from Redis in batches.
    */
@@ -214,9 +300,7 @@ export class RedisLayer implements CacheLayer {
     for (const key of keys) {
       this.validateKey(key)
     }
-    await this.runCommand(`deleteMany(${keys.length})`, () =>
-      this.client.del(...keys.map((key) => this.withPrefix(key)))
-    )
+    await this.deleteRawKeys(keys.map((key) => this.withPrefix(key)))
   }
 
   /**
@@ -248,21 +332,16 @@ export class RedisLayer implements CacheLayer {
    */
   async size(): Promise<number> {
     if (!this.prefix) {
-      return this.runCommand('dbsize()', () => this.client.dbsize())
+      const sizes = await Promise.all(
+        (await this.primaryClients()).map((client) => this.runCommand('dbsize()', () => client.dbsize()))
+      )
+      return sizes.reduce((total, count) => total + count, 0)
     }
 
-    const pattern = `${this.prefix}*`
-    let cursor = '0'
     let count = 0
-
-    do {
-      const [nextCursor, keys] = await this.runCommand(`scan("${pattern}")`, () =>
-        this.client.scan(cursor, 'MATCH', pattern, 'COUNT', this.scanCount)
-      )
-      cursor = nextCursor
+    for await (const keys of this.scanPages()) {
       count += keys.length
-    } while (cursor !== '0')
-
+    }
     return count
   }
 
@@ -271,7 +350,10 @@ export class RedisLayer implements CacheLayer {
    */
   async ping(): Promise<boolean> {
     try {
-      return (await this.runCommand('ping()', () => this.client.ping())) === 'PONG'
+      const replies = await Promise.all(
+        (await this.primaryClients()).map((client) => this.runCommand('ping()', () => client.ping()))
+      )
+      return replies.every((reply) => reply === 'PONG')
     } catch {
       return false
     }
@@ -297,73 +379,90 @@ export class RedisLayer implements CacheLayer {
       )
     }
 
-    const pattern = `${this.prefix}*`
-    let cursor = '0'
-
-    do {
-      const [nextCursor, keys] = await this.runCommand(`scan("${pattern}")`, () =>
-        this.client.scan(cursor, 'MATCH', pattern, 'COUNT', this.scanCount)
-      )
-      cursor = nextCursor
-
-      if (keys.length === 0) {
-        continue
-      }
-
-      // Delete in batches to avoid blocking Redis with huge DEL commands
-      for (let i = 0; i < keys.length; i += BATCH_DELETE_SIZE) {
-        const batch = keys.slice(i, i + BATCH_DELETE_SIZE)
-        await this.runCommand(`clear-del(${batch.length})`, () => this.client.del(...batch))
-      }
-    } while (cursor !== '0')
+    for await (const keys of this.scanPages()) {
+      await this.deleteRawKeys(keys)
+    }
   }
 
-  /**
-   * Returns keys under this layer's prefix without the prefix included.
-   */
+  /** Returns unique keys under this layer's prefix without the prefix included. */
   async keys(): Promise<string[]> {
     this.assertBulkKeyOwnership('keys')
-    const pattern = `${this.prefix}*`
-    const keys = await this.scanKeys(pattern)
-    if (!this.prefix) {
-      return keys
-    }
-    return keys.map((key) => key.slice(this.prefix.length))
+    return [...(await this.scanKeys())].map((key) => key.slice(this.prefix.length))
   }
 
-  /**
-   * Visits keys under this layer's prefix without materializing all results.
-   */
+  /** Visits keys under this layer's prefix, one SCAN page at a time. */
   async forEachKey(visitor: (key: string) => void | Promise<void>): Promise<void> {
     this.assertBulkKeyOwnership('forEachKey')
-    const pattern = `${this.prefix}*`
-    let cursor = '0'
-
-    do {
-      const [nextCursor, keys] = await this.runCommand(`scan("${pattern}")`, () =>
-        this.client.scan(cursor, 'MATCH', pattern, 'COUNT', this.scanCount)
-      )
-      cursor = nextCursor
-
+    for await (const keys of this.scanPages()) {
       for (const key of keys) {
-        await visitor(this.prefix ? key.slice(this.prefix.length) : key)
+        await visitor(key.slice(this.prefix.length))
       }
-    } while (cursor !== '0')
+    }
   }
 
-  private async scanKeys(pattern: string): Promise<string[]> {
-    const matches: string[] = []
-    let cursor = '0'
+  private async primaryClients(): Promise<RedisPrimary[]> {
+    if (!this.cluster) {
+      return [this.client]
+    }
 
-    do {
-      const [nextCursor, keys] = await this.runCommand(`scan("${pattern}")`, () =>
-        this.client.scan(cursor, 'MATCH', pattern, 'COUNT', this.scanCount)
-      )
-      cursor = nextCursor
-      matches.push(...keys)
-    } while (cursor !== '0')
+    const cluster = this.cluster
+    if (cluster.status !== 'ready') {
+      // Queues behind topology discovery (also initiates a lazy connection).
+      await this.runCommand('cluster-ready()', () => cluster.ping())
+    }
+    const primaries = cluster.nodes('master')
+    if (primaries.length === 0) {
+      throw new Error('RedisLayer: Redis Cluster has no known primary nodes.')
+    }
+    return primaries
+  }
 
+  private async *scanPages(): AsyncGenerator<string[]> {
+    // Redis MATCH is a glob; the layer prefix is always literal.
+    const pattern = `${Array.from(this.prefix, (char) => ('\\*?[]'.includes(char) ? `\\${char}` : char)).join('')}*`
+    for (const primary of await this.primaryClients()) {
+      let cursor = '0'
+      do {
+        const [nextCursor, keys] = await this.runCommand(`scan("${pattern}")`, () =>
+          primary.scan(cursor, 'MATCH', pattern, 'COUNT', this.scanCount)
+        )
+        cursor = nextCursor
+        yield keys.filter((key) => key.startsWith(this.prefix))
+      } while (cursor !== '0')
+    }
+  }
+
+  private async scanKeys(): Promise<Set<string>> {
+    const matches = new Set<string>()
+    for await (const page of this.scanPages()) {
+      for (const key of page) {
+        matches.add(key)
+      }
+    }
     return matches
+  }
+
+  private async deleteRawKeys(keys: string[]): Promise<void> {
+    if (this.cluster) {
+      // A multi-key DEL would require all keys to share a hash slot.
+      await this.runClusterBatches(keys, (key) =>
+        this.runCommand(`delete(${this.displayKey(key)})`, () => this.client.del(key))
+      )
+      return
+    }
+
+    for (let i = 0; i < keys.length; i += BATCH_DELETE_SIZE) {
+      const batch = keys.slice(i, i + BATCH_DELETE_SIZE)
+      await this.runCommand(`deleteMany(${batch.length})`, () => this.client.del(...batch))
+    }
+  }
+
+  private async runClusterBatches<T, R>(items: T[], run: (item: T) => Promise<R>): Promise<R[]> {
+    const results: R[] = []
+    for (let i = 0; i < items.length; i += CLUSTER_BATCH_SIZE) {
+      results.push(...(await Promise.all(items.slice(i, i + CLUSTER_BATCH_SIZE).map(run))))
+    }
+    return results
   }
 
   private withPrefix(key: string): string {
@@ -392,19 +491,21 @@ export class RedisLayer implements CacheLayer {
     return key.length > 64 ? `${key.slice(0, 64)}...` : key
   }
 
-  private async deserializeOrDelete<T>(key: string, payload: string | Buffer): Promise<T | null> {
+  private async deserializeOrDelete<T>(key: string, payload: string | Buffer, repair = true): Promise<T | null> {
     let decodedPayload: string | Buffer
     try {
       decodedPayload = await this.decodePayload(payload)
     } catch {
-      await this.deleteCorruptedKey(key)
+      if (repair) {
+        await this.deleteCorruptedKey(key)
+      }
       return null
     }
 
     for (const serializer of this.serializers) {
       try {
         const value = serializer.deserialize<T>(decodedPayload)
-        if (serializer !== this.primarySerializer()) {
+        if (repair && serializer !== this.primarySerializer()) {
           await this.rewriteWithPrimarySerializer(key, value).catch(() => undefined)
         }
         return value
@@ -413,7 +514,9 @@ export class RedisLayer implements CacheLayer {
       }
     }
 
-    await this.deleteCorruptedKey(key)
+    if (repair) {
+      await this.deleteCorruptedKey(key)
+    }
     return null
   }
 

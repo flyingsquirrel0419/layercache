@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { CacheStack } from '../../src/CacheStack'
 import { MemoryLayer } from '../../src/layers/MemoryLayer'
 
@@ -41,5 +41,49 @@ describe('stampede options passthrough', () => {
     ).rejects.toThrow(/timed out/)
 
     await expect(cache.get('slow:key', async () => 'fresh')).resolves.toBe('fresh')
+  })
+
+  it('only cancels the shared fetch when its last waiting caller times out', async () => {
+    vi.useFakeTimers()
+    try {
+      const cache = new CacheStack([new MemoryLayer({ ttl: 60_000 })], {
+        stampedeEntryTimeoutMs: 50
+      })
+      const cancelled = vi.fn()
+      const fetcher = vi.fn(
+        ({ signal }: { signal: AbortSignal }) =>
+          new Promise<string>((_, reject) => {
+            signal.addEventListener(
+              'abort',
+              () => {
+                cancelled()
+                reject(signal.reason)
+              },
+              { once: true }
+            )
+          })
+      )
+      const timeoutA = expect(cache.get('shared', fetcher)).rejects.toThrow(/timed out/)
+      await vi.advanceTimersByTimeAsync(20)
+      const timeoutB = expect(cache.get('shared', fetcher)).rejects.toThrow(/timed out/)
+      await vi.advanceTimersByTimeAsync(30)
+      await timeoutA
+
+      expect(fetcher).toHaveBeenCalledTimes(1)
+      expect(cancelled).not.toHaveBeenCalled()
+
+      await vi.advanceTimersByTimeAsync(20)
+      await timeoutB
+      expect(cancelled).toHaveBeenCalledOnce()
+      await expect(
+        cache.get('shared', async ({ signal }) => {
+          expect(signal.aborted).toBe(false)
+          return 'fresh'
+        })
+      ).resolves.toBe('fresh')
+      await cache.disconnect()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

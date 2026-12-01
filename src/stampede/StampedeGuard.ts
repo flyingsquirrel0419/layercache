@@ -3,6 +3,8 @@ interface InFlightEntry<T = unknown> {
   references: number
   settled: boolean
   timedOut: boolean
+  timeoutError?: Error
+  cancel?: (reason: Error) => void
 }
 
 interface StampedeGuardOptions {
@@ -39,7 +41,7 @@ export class StampedeGuard {
   /**
    * Deduplicates concurrent work for the same key in this process.
    */
-  async execute<T>(key: string, task: () => Promise<T>): Promise<T> {
+  async execute<T>(key: string, task: () => Promise<T>, cancel?: (reason: Error) => void): Promise<T> {
     const existing = this.inFlight.get(key) as InFlightEntry<T> | undefined
     if (existing) {
       existing.references += 1
@@ -61,7 +63,8 @@ export class StampedeGuard {
       promise: taskPromise,
       references: 1,
       settled: false,
-      timedOut: false
+      timedOut: false,
+      cancel
     }
     this.activeTasks += 1
     this.inFlight.set(key, entry)
@@ -81,6 +84,10 @@ export class StampedeGuard {
   releaseTimedOut(key: string): void {
     const entry = this.inFlight.get(key)
     if (!entry || entry.timedOut) return
+    this.detachTimedOutEntry(key, entry)
+  }
+
+  private detachTimedOutEntry(key: string, entry: InFlightEntry): void {
     entry.timedOut = true
     this.inFlight.delete(key)
     this.onEntryTimeout?.(key)
@@ -93,12 +100,10 @@ export class StampedeGuard {
   private withTimeout<T>(key: string, entry: InFlightEntry<T>, promise: Promise<T>, timeoutMs: number): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
-        if (this.inFlight.get(key) === entry) this.releaseTimedOut(key)
-        reject(
-          new Error(
-            `StampedeGuard: task for key "${key.slice(0, 64)}${key.length > 64 ? '...' : ''}" timed out after ${timeoutMs}ms.`
-          )
+        entry.timeoutError ??= new Error(
+          `StampedeGuard: task for key "${key.slice(0, 64)}${key.length > 64 ? '...' : ''}" timed out after ${timeoutMs}ms.`
         )
+        reject(entry.timeoutError)
       }, timeoutMs)
 
       promise.then(
@@ -117,8 +122,18 @@ export class StampedeGuard {
   private releaseEntry(key: string, entry: InFlightEntry): void {
     entry.references -= 1
     const current = this.inFlight.get(key)
-    if (current === entry && entry.references === 0 && entry.settled) {
-      this.inFlight.delete(key)
+    if (entry.references !== 0) return
+
+    if (entry.settled) {
+      if (current === entry) this.inFlight.delete(key)
+      return
+    }
+
+    if (entry.timeoutError) {
+      // A later caller gets its own wait window. Do not cancel or detach the
+      // shared fetch while any caller is still waiting for it.
+      if (current === entry) this.detachTimedOutEntry(key, entry)
+      entry.cancel?.(entry.timeoutError)
     }
   }
 

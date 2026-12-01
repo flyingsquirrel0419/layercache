@@ -19,7 +19,7 @@ import {
 import { CacheStackInvalidationSupport } from './internal/CacheStackInvalidationSupport'
 import { CacheStackLayerWriter, type CacheWriteFence, type CacheWriteKind } from './internal/CacheStackLayerWriter'
 import { CacheStackMaintenance } from './internal/CacheStackMaintenance'
-import { CacheStackReader } from './internal/CacheStackReader'
+import { CacheStackReader, type FetcherMetadata } from './internal/CacheStackReader'
 import {
   resolveRecoverableLayerFailure,
   shouldSkipLayer as shouldSkipDegradedLayer
@@ -40,22 +40,29 @@ import {
   validateTtlPolicy
 } from './internal/CacheStackValidation'
 import { CircuitBreakerManager } from './internal/CircuitBreakerManager'
+import { FailureBackoff } from './internal/FailureBackoff'
 import { FetchRateLimiter } from './internal/FetchRateLimiter'
 import { MetricsCollector } from './internal/MetricsCollector'
 import { isStoredValueEnvelope, resolveStoredValue } from './internal/StoredValue'
 import { TtlResolver } from './internal/TtlResolver'
 import { TagIndex } from './invalidation/TagIndex'
 import { JsonSerializer } from './serialization/JsonSerializer'
+import {
+  DEFAULT_SINGLE_FLIGHT_LEASE_MS,
+  DEFAULT_SINGLE_FLIGHT_MAX_HOLD_MS,
+  DEFAULT_SINGLE_FLIGHT_TIMEOUT_MS
+} from './singleflight/timing'
 import { StampedeGuard } from './stampede/StampedeGuard'
 import {
   type CacheAdaptiveTtlOptions,
   type CacheCircuitBreakerOptions,
   type CacheContextOptionsContext,
+  type CacheDeleteOptions,
   type CacheEntryResult,
   type CacheEntryWriteKind,
   type CacheEntryWriteOptions,
+  type CacheExpireOptions,
   type CacheFetcher,
-  type CacheFetcherContext,
   type CacheGetOptions,
   type CacheHealthCheckResult,
   type CacheHitRateSnapshot,
@@ -166,6 +173,7 @@ export class CacheStack extends EventEmitter {
   private nextOperationId = 0
   private currentGeneration?: number
   private isDisconnecting = false
+  private readonly failureBackoff?: FailureBackoff
   private readonly reader: CacheStackReader
   private disconnectPromise?: Promise<void>
 
@@ -204,6 +212,19 @@ export class CacheStack extends EventEmitter {
     const debugEnv = process.env.DEBUG?.split(',').includes('layercache:debug') ?? false
     this.logger =
       typeof options.logger === 'object' ? options.logger : new DebugLogger(Boolean(options.logger) || debugEnv)
+    if (options.singleFlightCoordinator) {
+      const leaseMs = Math.min(
+        options.singleFlightLeaseMs ?? DEFAULT_SINGLE_FLIGHT_LEASE_MS,
+        options.singleFlightMaxHoldMs ?? DEFAULT_SINGLE_FLIGHT_MAX_HOLD_MS
+      )
+      const waitTimeoutMs = options.singleFlightTimeoutMs ?? DEFAULT_SINGLE_FLIGHT_TIMEOUT_MS
+      if (waitTimeoutMs <= leaseMs) {
+        this.logger.warn?.('single-flight-wait-timeout-not-longer-than-lease', { waitTimeoutMs, leaseMs })
+      }
+    }
+    if (options.failureBackoffStore) {
+      this.failureBackoff = new FailureBackoff(options.failureBackoffStore, options.failureBackoff, this.logger)
+    }
     this.tagIndex = options.tagIndex ?? new TagIndex()
     this.keyDiscovery = new CacheKeyDiscovery({
       layers: this.layers,
@@ -280,6 +301,7 @@ export class CacheStack extends EventEmitter {
       tagIndex: this.tagIndex,
       circuitBreakerManager: this.circuitBreakerManager,
       fetchRateLimiter: this.fetchRateLimiter,
+      failureBackoff: this.failureBackoff,
       stampedeGuard: this.stampedeGuard,
       ttlResolver: this.ttlResolver,
       logger: this.logger,
@@ -289,6 +311,7 @@ export class CacheStack extends EventEmitter {
       emitError: (operation, context) => this.emitError(operation, context),
       formatError: (error) => this.formatError(error),
       storeEntry: (key, kind, value, options, fence) => this.storeEntry(key, kind, value, options, fence),
+      evictEntry: (key, layers) => this.deletePreparedKey(key, layers),
       recordCircuitFailure: (key, breakerKey, options, error) =>
         this.recordCircuitFailure(key, breakerKey, options, error),
       resolveLayerMs: (layerName, override, globalDefault, fallback) =>
@@ -301,11 +324,12 @@ export class CacheStack extends EventEmitter {
         key: string,
         fetcher: CacheFetcher<T>,
         options?: CacheGetOptions,
-        fetcherContext?: CacheFetcherContext<T>
+        fetcherContext?: FetcherMetadata<T>
       ) => this.scheduleBackgroundRefresh(key, fetcher, options, fetcherContext),
       stampedePrevention: options.stampedePrevention,
       singleFlightCoordinator: options.singleFlightCoordinator,
       singleFlightLeaseMs: options.singleFlightLeaseMs,
+      singleFlightMaxHoldMs: options.singleFlightMaxHoldMs,
       singleFlightTimeoutMs: options.singleFlightTimeoutMs,
       singleFlightPollMs: options.singleFlightPollMs,
       singleFlightRenewIntervalMs: options.singleFlightRenewIntervalMs,
@@ -329,7 +353,7 @@ export class CacheStack extends EventEmitter {
   async get<T>(key: string, fetcher?: CacheFetcher<T>, options?: CacheGetOptions): Promise<T | undefined> {
     return this.observeOperation('layercache.get', { 'layercache.key': String(key ?? '') }, async () => {
       const normalizedKey = this.qualifyKey(validateCacheKey(key))
-      this.validateWriteOptions(options)
+      this.validateGetOptions(options)
       await this.awaitStartup('get')
       return this.reader.getPrepared(normalizedKey, fetcher, options)
     })
@@ -502,17 +526,11 @@ export class CacheStack extends EventEmitter {
   /**
    * Deletes the key from all layers and publishes an invalidation message.
    */
-  async delete(key: string): Promise<void> {
+  async delete(key: string, options?: CacheDeleteOptions): Promise<void> {
     await this.observeOperation('layercache.delete', { 'layercache.key': String(key ?? '') }, async () => {
       const normalizedKey = this.qualifyKey(validateCacheKey(key))
       await this.awaitStartup('delete')
-      await this.deleteKeys([normalizedKey])
-      await this.publishInvalidation({
-        scope: 'key',
-        keys: [normalizedKey],
-        sourceId: this.instanceId,
-        operation: 'delete'
-      })
+      await this.deletePreparedKey(normalizedKey, this.layers, options?.resetFailureBackoff === true)
     })
   }
 
@@ -554,8 +572,8 @@ export class CacheStack extends EventEmitter {
   /**
    * Alias for `delete(key)` that matches the `invalidateBy*` API family.
    */
-  async invalidateByKey(key: string): Promise<void> {
-    await this.delete(key)
+  async invalidateByKey(key: string, options?: CacheDeleteOptions): Promise<void> {
+    await this.delete(key, options)
   }
 
   /**
@@ -568,10 +586,25 @@ export class CacheStack extends EventEmitter {
   /**
    * Marks one exact key expired without deleting its stale value.
    */
-  async expireByKey(key: string): Promise<void> {
-    await this.observeOperation('layercache.expire_by_key', { 'layercache.key': String(key ?? '') }, async () => {
+  expireByKey(key: string): Promise<void>
+  expireByKey<T>(key: string, options: CacheExpireOptions<T>): Promise<boolean>
+  expireByKey<T>(key: string, options: CacheExpireOptions<T> | undefined): Promise<boolean | undefined>
+  expireByKey<T>(key: string, options?: CacheExpireOptions<T>): Promise<void> | Promise<boolean | undefined> {
+    return this.observeOperation('layercache.expire_by_key', { 'layercache.key': String(key ?? '') }, async () => {
       const normalizedKey = this.qualifyKey(validateCacheKey(key))
       await this.awaitStartup('expireByKey')
+      if (options !== undefined) {
+        const changed = await this.invalidation.expireMatchingKey(this.layers, normalizedKey, options)
+        if (changed) {
+          const keys = [normalizedKey]
+          this.maintenance.bumpKeyEpochs(keys)
+          this.metricsCollector.increment('invalidations')
+          this.logger.debug?.('expire', { keys })
+          this.emit('expire', { keys })
+        }
+        return changed
+      }
+
       await this.expireKeys([normalizedKey])
       await this.publishInvalidation({
         scope: 'key',
@@ -579,6 +612,7 @@ export class CacheStack extends EventEmitter {
         sourceId: this.instanceId,
         operation: 'expire'
       })
+      return undefined
     })
   }
 
@@ -619,7 +653,7 @@ export class CacheStack extends EventEmitter {
         ...entry,
         key: this.qualifyKey(validateCacheKey(entry.key))
       }))
-      normalizedEntries.forEach((entry) => this.validateWriteOptions(entry.options))
+      normalizedEntries.forEach((entry) => this.validateGetOptions(entry.options))
       const canFastPath = normalizedEntries.every((entry) => entry.fetch === undefined && entry.options === undefined)
       if (!canFastPath) {
         await this.awaitStartup('mget')
@@ -629,24 +663,31 @@ export class CacheStack extends EventEmitter {
             promise: Promise<T | undefined>
             fetch?: CacheFetcher<T>
             optionsSignature: string
+            evictOnError?: CacheGetOptions['evictOnError']
           }
         >()
 
         return Promise.all(
           normalizedEntries.map((entry) => {
-            const optionsSignature = serializeOptions(entry.options)
+            const { evictOnError, ...otherOptions } = entry.options ?? {}
+            const optionsSignature = serializeOptions(entry.options && otherOptions)
             const existing = pendingReads.get(entry.key)
             if (!existing) {
               const promise = this.reader.getPrepared(entry.key, entry.fetch, entry.options)
               pendingReads.set(entry.key, {
                 promise,
                 fetch: entry.fetch,
-                optionsSignature
+                optionsSignature,
+                evictOnError
               })
               return promise
             }
 
-            if (existing.fetch !== entry.fetch || existing.optionsSignature !== optionsSignature) {
+            if (
+              existing.fetch !== entry.fetch ||
+              existing.optionsSignature !== optionsSignature ||
+              existing.evictOnError !== evictOnError
+            ) {
               const displayKey = entry.key.length > 64 ? `${entry.key.slice(0, 64)}...` : entry.key
               throw new Error(`mget received conflicting entries for key "${displayKey}".`)
             }
@@ -1145,10 +1186,10 @@ export class CacheStack extends EventEmitter {
       this.isDisconnecting = true
       this.disconnectPromise = (async () => {
         await this.startup
+        this.reader.abortAllFetches()
         await this.unsubscribeInvalidation?.()
         await this.flushWriteBehindQueue()
         await this.maintenance.waitForGenerationCleanup()
-        this.reader.abortAllRefreshes()
         await Promise.allSettled(
           this.reader.getAllRefreshPromises().map((promise) => {
             let timer: ReturnType<typeof setTimeout> | undefined
@@ -1197,6 +1238,7 @@ export class CacheStack extends EventEmitter {
     if (this.maintenance.isWriteOutdated(key, clearEpoch, keyEpoch)) {
       return false
     }
+    if (this.failureBackoff) await this.failureBackoff.clear(key)
     if (resolvedOptions?.tags) {
       await this.tagIndex.track(key, resolvedOptions.tags)
     } else {
@@ -1222,6 +1264,14 @@ export class CacheStack extends EventEmitter {
     const { clearEpoch, entryEpochs } = await this.layerWriter.writeBatch(resolvedEntries)
     if (clearEpoch !== this.maintenance.currentClearEpoch()) {
       return
+    }
+
+    const failureBackoff = this.failureBackoff
+    if (failureBackoff) {
+      const committedKeys = [...entryEpochs].filter(
+        ([key, epoch]) => !this.maintenance.isWriteOutdated(key, clearEpoch, epoch)
+      )
+      await Promise.all(committedKeys.map(([key]) => failureBackoff.clear(key)))
     }
 
     for (const entry of resolvedEntries) {
@@ -1326,13 +1376,24 @@ export class CacheStack extends EventEmitter {
     return prototype === Object.prototype || prototype === null
   }
 
-  private async deleteKeys(keys: string[]): Promise<void> {
+  private async deletePreparedKey(key: string, layers = this.layers, resetFailureBackoff = false): Promise<void> {
+    await this.deleteKeys([key], layers)
+    if (resetFailureBackoff) await this.failureBackoff?.clear(key)
+    await this.publishInvalidation({
+      scope: 'key',
+      keys: [key],
+      sourceId: this.instanceId,
+      operation: 'delete'
+    })
+  }
+
+  private async deleteKeys(keys: string[], layers = this.layers): Promise<void> {
     if (keys.length === 0) {
       return
     }
 
     this.maintenance.bumpKeyEpochs(keys)
-    await this.invalidation.deleteKeysFromLayers(this.layers, keys)
+    await this.invalidation.deleteKeysFromLayers(layers, keys)
 
     for (const key of keys) {
       await this.tagIndex.remove(key)
@@ -1620,12 +1681,18 @@ export class CacheStack extends EventEmitter {
       throw new Error('singleFlightCoordinator requires stampedePrevention to remain enabled.')
     }
 
+    this.validateFailureBackoff(this.options.failureBackoff)
+
     validateLayerNumberOption('negativeTtl', this.options.negativeTtl)
     validateLayerNumberOption('staleWhileRevalidate', this.options.staleWhileRevalidate)
     validateLayerNumberOption('staleIfError', this.options.staleIfError)
     validateLayerNumberOption('ttlJitter', this.options.ttlJitter)
     validateLayerNumberOption('refreshAhead', this.options.refreshAhead)
     validatePositiveNumber('singleFlightLeaseMs', this.options.singleFlightLeaseMs)
+    const maxHoldMs = this.options.singleFlightMaxHoldMs
+    if (maxHoldMs !== undefined && (!Number.isSafeInteger(maxHoldMs) || maxHoldMs <= 0)) {
+      throw new Error('singleFlightMaxHoldMs must be a positive integer.')
+    }
     validatePositiveNumber('singleFlightTimeoutMs', this.options.singleFlightTimeoutMs)
     validatePositiveNumber('singleFlightPollMs', this.options.singleFlightPollMs)
     validatePositiveNumber('singleFlightRenewIntervalMs', this.options.singleFlightRenewIntervalMs)
@@ -1656,6 +1723,24 @@ export class CacheStack extends EventEmitter {
     )
     if (this.options.generation !== undefined) {
       validateNonNegativeNumber('generation', this.options.generation)
+    }
+  }
+
+  private validateFailureBackoff(duration: number | undefined): void {
+    if (duration === undefined) return
+    if (!Number.isSafeInteger(duration) || duration <= 0 || duration > 2_147_483_647) {
+      throw new RangeError('failureBackoff must be a positive integer no larger than 2147483647.')
+    }
+    if (!this.options.failureBackoffStore) {
+      throw new Error('failureBackoff requires a failureBackoffStore.')
+    }
+  }
+
+  private validateGetOptions(options: CacheGetOptions | undefined): void {
+    this.validateWriteOptions(options)
+    this.validateFailureBackoff(options?.failureBackoff)
+    if (options?.evictOnError !== undefined && typeof options.evictOnError !== 'function') {
+      throw new Error('options.evictOnError must be a function.')
     }
   }
 
@@ -1700,7 +1785,7 @@ export class CacheStack extends EventEmitter {
     key: string,
     fetcher: CacheFetcher<T>,
     options?: CacheGetOptions,
-    fetcherContext?: CacheFetcherContext<T>
+    fetcherContext?: FetcherMetadata<T>
   ): void {
     this.reader.runScheduleBackgroundRefresh(key, fetcher, options, fetcherContext)
   }

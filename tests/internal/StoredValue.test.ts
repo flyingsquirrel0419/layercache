@@ -259,12 +259,14 @@ describe('StoredValue', () => {
     const envelope = createStoredValueEnvelope({
       kind: 'value',
       value: 'ok',
+      writeId: 'test-write',
       freshTtlMs: 5_000,
       staleIfErrorMs: 5_000,
       now
     })
 
     const refreshed = refreshStoredEnvelope(envelope, now + 10_000)
+    expect(refreshed).toMatchObject({ writeId: 'test-write' })
     expect(isStoredValueEnvelope(refreshed)).toBe(true)
     expect((refreshed as { freshUntil: number }).freshUntil).toBe(now + 15_000)
     expect(refreshStoredEnvelope('plain')).toBe('plain')

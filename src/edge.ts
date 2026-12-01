@@ -4,6 +4,7 @@ export { PatternMatcher } from './invalidation/PatternMatcher'
 export { TagIndex } from './invalidation/TagIndex'
 export { createHonoCacheMiddleware } from './integrations/hono'
 export type {
+  CacheDeleteOptions,
   CacheGetOptions,
   CacheLayer,
   CacheLayerSetManyEntry,

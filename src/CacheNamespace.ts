@@ -7,7 +7,9 @@ import {
   createEmptyNamespaceMetrics
 } from './internal/CacheNamespaceMetrics'
 import type {
+  CacheDeleteOptions,
   CacheEntryResult,
+  CacheExpireOptions,
   CacheFetcher,
   CacheGetOptions,
   CacheHitRateSnapshot,
@@ -103,8 +105,8 @@ export class CacheNamespace {
   /**
    * Deletes a namespaced key from all layers.
    */
-  async delete(key: string): Promise<void> {
-    await this.trackMetrics(() => this.cache.delete(this.qualify(key)))
+  async delete(key: string, options?: CacheDeleteOptions): Promise<void> {
+    await this.trackMetrics(() => this.cache.delete(this.qualify(key), options))
   }
 
   /**
@@ -117,8 +119,8 @@ export class CacheNamespace {
   /**
    * Alias for `delete(key)` scoped to this namespace.
    */
-  async invalidateByKey(key: string): Promise<void> {
-    await this.trackMetrics(() => this.cache.invalidateByKey(this.qualify(key)))
+  async invalidateByKey(key: string, options?: CacheDeleteOptions): Promise<void> {
+    await this.trackMetrics(() => this.cache.invalidateByKey(this.qualify(key), options))
   }
 
   /**
@@ -131,8 +133,11 @@ export class CacheNamespace {
   /**
    * Marks one exact namespaced key expired without deleting its stale value.
    */
-  async expireByKey(key: string): Promise<void> {
-    await this.trackMetrics(() => this.cache.expireByKey(this.qualify(key)))
+  expireByKey(key: string): Promise<void>
+  expireByKey<T>(key: string, options: CacheExpireOptions<T>): Promise<boolean>
+  expireByKey<T>(key: string, options: CacheExpireOptions<T> | undefined): Promise<boolean | undefined>
+  expireByKey<T>(key: string, options?: CacheExpireOptions<T>): Promise<void> | Promise<boolean | undefined> {
+    return this.trackMetrics(() => this.cache.expireByKey(this.qualify(key), options))
   }
 
   /**

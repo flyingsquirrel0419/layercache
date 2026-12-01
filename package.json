@@ -1,6 +1,6 @@
 {
   "name": "layercache",
-  "version": "5.0.0",
+  "version": "6.0.0",
   "description": "Production-ready multi-layer caching for Node.js. Stack memory + Redis + disk behind one API with stampede prevention, tag invalidation, stale serving, and full observability.",
   "keywords": [
     "cache",
@@ -63,6 +63,7 @@
     "test": "vitest run --project unit",
     "test:coverage": "vitest run --coverage --project unit",
     "test:integration": "vitest run --project real-redis",
+    "test:cluster": "vitest run --project redis-cluster",
     "test:all": "vitest run",
     "test:watch": "vitest --project unit",
     "lint": "biome check .",

@@ -1,4 +1,4 @@
-import Redis from 'ioredis'
+import Redis, { type RedisOptions } from 'ioredis'
 import RedisMock from 'ioredis-mock'
 import { describe, inject, it } from 'vitest'
 import { DEFAULT_REDIS_PORT } from './redis-config'
@@ -48,9 +48,9 @@ function track(instance: Redis): Redis {
  * logical db so parallel workers cannot see each other's keys. Every instance
  * (including clients created via duplicate()) is tracked for cleanup.
  */
-export function createTestRedis(): Redis {
+export function createTestRedis(options: Pick<RedisOptions, 'stringNumbers'> = {}): Redis {
   if (useRealRedis) {
-    return track(new Redis(REDIS_URL, { db: REAL_REDIS_DB }))
+    return track(new Redis(REDIS_URL, { ...options, db: REAL_REDIS_DB }))
   }
 
   return track(new RedisMock())

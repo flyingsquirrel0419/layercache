@@ -101,10 +101,11 @@ export class CacheStackMaintenance {
     expectedClearEpoch: number,
     expectedKeyEpoch: number,
     operation: () => Promise<void>,
-    cleanup: () => Promise<void>
+    cleanup: () => Promise<void>,
+    canStart?: () => boolean
   ): Promise<boolean> {
     const run = async (): Promise<boolean> => {
-      if (this.isWriteOutdated(key, expectedClearEpoch, expectedKeyEpoch)) return false
+      if (this.isWriteOutdated(key, expectedClearEpoch, expectedKeyEpoch) || canStart?.() === false) return false
       await operation()
       if (!this.isWriteOutdated(key, expectedClearEpoch, expectedKeyEpoch)) return true
       await cleanup()

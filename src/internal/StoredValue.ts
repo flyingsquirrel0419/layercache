@@ -1,6 +1,7 @@
 export interface StoredValueEnvelope {
   __layercache: 1
   kind: 'value' | 'empty'
+  writeId?: string
   value?: unknown
   freshUntil: number | null
   staleUntil: number | null
@@ -90,6 +91,7 @@ export function isStoredValueEnvelope(value: unknown): value is StoredValueEnvel
 
 export function createStoredValueEnvelope(options: {
   kind: 'value' | 'empty'
+  writeId?: string
   value?: unknown
   freshTtlMs?: number
   staleWhileRevalidateMs?: number
@@ -108,6 +110,7 @@ export function createStoredValueEnvelope(options: {
   return {
     __layercache: 1,
     kind: options.kind,
+    ...(options.writeId !== undefined ? { writeId: options.writeId } : {}),
     value: options.value,
     freshUntil,
     staleUntil,
@@ -188,6 +191,7 @@ export function refreshStoredEnvelope(stored: unknown, now = Date.now()): unknow
 
   return createStoredValueEnvelope({
     kind: stored.kind,
+    writeId: stored.writeId,
     value: stored.value,
     freshTtlMs: stored.freshTtlMs ?? undefined,
     staleWhileRevalidateMs: stored.staleWhileRevalidateMs ?? undefined,
