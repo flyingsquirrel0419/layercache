@@ -82,6 +82,32 @@ const user = await cache.get<User>('user:123', () => db.findUser(123), {
 })
 ```
 
+**Cancelling read-through fetches.** Every fetcher receives a shared
+`AbortSignal` in its context. Pass it to your upstream client to stop work
+when the cache abandons a timed-out fetch or disconnects.
+
+```ts
+await cache.get('user:42', async ({ signal }) => {
+  const response = await fetch('https://example.com/users/42', { signal })
+  if (!response.ok) throw new Error(`Origin returned ${response.status}`)
+  return response.json()
+}, { ttl: 60_000 })
+```
+
+For a locally deduplicated fetch, `stampedeEntryTimeoutMs` bounds each
+caller's wait; the shared signal aborts only when no callers still wait.
+A refresh started in the background uses `backgroundRefreshTimeoutMs`.
+If a background refresh only joined an existing foreground fetch, its
+own timeout does not abort that shared foreground work.
+`RedisSingleFlightCoordinator` also cancels when it can no longer guarantee
+its lock is valid. Custom coordinators can pass a lease-loss signal to their
+worker to opt into this behavior.
+
+Cancellation is cooperative. A fetcher that ignores the signal can still
+finish, but a result that arrives after cancellation is not stored. A
+background fetch that ignores cancellation remains deduplicated until it
+settles.
+
 #### `cache.getOrThrow<T>(key, fetcher?, options?): Promise<T>`
 
 Like `get()`, but throws `CacheMissError` instead of returning `undefined`. A stored `null` is a cache hit and is returned normally.
@@ -674,7 +700,8 @@ class MyCustomLayer implements CacheLayer {
 | `fetcherRateLimit` | `RateLimitOptions` | - | Global rate limiting |
 | `backgroundRefreshTimeoutMs` | `number` | `30000` | Max time for stale refresh attempts |
 | `singleFlightCoordinator` | `RedisSingleFlightCoordinator` | - | Distributed deduplication |
-| `singleFlightLeaseMs` | `number` | `30000` | Distributed lock duration |
+| `singleFlightLeaseMs` | `number` | `3000` | Distributed lock lease between renewals |
+| `singleFlightMaxHoldMs` | `number` | `60000` | Maximum Redis lock hold, including renewals |
 | `singleFlightTimeoutMs` | `number` | `5000` | Wait timeout for distributed lock |
 | `singleFlightPollMs` | `number` | `50` | Polling interval |
 | `singleFlightRenewIntervalMs` | `number` | - | Lease renewal cadence |
@@ -972,7 +999,8 @@ const coordinator = new RedisSingleFlightCoordinator({ client: redis })
 
 new CacheStack([...], {
   singleFlightCoordinator: coordinator,
-  singleFlightLeaseMs: 30_000,
+  singleFlightLeaseMs: 3_000,
+  singleFlightMaxHoldMs: 60_000,
   singleFlightRenewIntervalMs: 10_000,
 })
 ```

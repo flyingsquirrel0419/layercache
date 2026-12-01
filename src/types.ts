@@ -127,6 +127,8 @@ export interface CacheFetcherContext<T = unknown> {
   key: string
   /** Existing stale value, when a refresh is triggered from stale state. */
   currentValue: T | undefined
+  /** Cancels this shared fetch when the cache no longer needs its result. */
+  signal: AbortSignal
   /** Cache state that caused the fetcher to run. */
   state: 'miss' | 'fresh' | 'stale-while-revalidate' | 'stale-if-error'
   /** Layer that supplied the existing value, when available. */
@@ -353,8 +355,18 @@ export interface CacheSingleFlightExecutionOptions {
   waitTimeoutMs: number
   /** Poll interval in milliseconds for waiters. */
   pollIntervalMs: number
+  /** Maximum Redis lock hold in milliseconds, including renewals. Defaults to 60 seconds. */
+  maxHoldMs?: number
   /** Optional interval in milliseconds for renewing a worker lock lease. */
   renewIntervalMs?: number
+}
+
+/** Lease information a coordinator may provide to its worker. */
+export interface CacheSingleFlightLease {
+  /** Whether the coordinator still considers this lease valid. */
+  isActive(): boolean
+  /** Aborted when the coordinator can no longer guarantee it holds the lease. */
+  signal?: AbortSignal
 }
 
 /** Coordinator that deduplicates fetchers across processes. */
@@ -363,7 +375,7 @@ export interface CacheSingleFlightCoordinator {
   execute<T>(
     key: string,
     options: CacheSingleFlightExecutionOptions,
-    worker: () => Promise<T>,
+    worker: (lease?: CacheSingleFlightLease) => Promise<T>,
     waiter: () => Promise<T>
   ): Promise<T>
 }
@@ -430,6 +442,8 @@ export interface CacheStackOptions {
   singleFlightCoordinator?: CacheSingleFlightCoordinator
   /** Distributed single-flight lock lease in milliseconds. */
   singleFlightLeaseMs?: number
+  /** Absolute maximum Redis single-flight hold including renewals. Defaults to 60 seconds. */
+  singleFlightMaxHoldMs?: number
   /** Maximum milliseconds waiters poll for distributed single-flight completion. */
   singleFlightTimeoutMs?: number
   /** Poll interval in milliseconds for distributed single-flight waiters. */

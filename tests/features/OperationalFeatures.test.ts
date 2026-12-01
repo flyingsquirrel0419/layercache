@@ -1188,13 +1188,20 @@ describe('operational features', () => {
     try {
       const client = {
         store: new Map<string, string>(),
-        async set(key: string, token: string, ..._args: unknown[]) {
-          this.store.set(key, token)
-          return 'OK'
-        },
-        async eval(_script: string, _numKeys: number, key: string, token: string, leaseMs?: string) {
-          if (leaseMs !== undefined) {
+        async eval(
+          _script: string,
+          _numKeys: number,
+          key: string,
+          token: string,
+          leaseMs?: string,
+          maxHoldMs?: string
+        ) {
+          if (maxHoldMs !== undefined) {
             throw new Error('renew failed')
+          }
+          if (leaseMs !== undefined) {
+            this.store.set(key, token)
+            return 'OK'
           }
 
           if (this.store.get(key) === token) {
