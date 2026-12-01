@@ -7,7 +7,7 @@ import { MemoryLayer } from '../src/layers/MemoryLayer'
 import { RedisLayer } from '../src/layers/RedisLayer'
 import { RedisSingleFlightCoordinator } from '../src/singleflight/RedisSingleFlightCoordinator'
 import { type CacheLayer, CacheMissError, type InvalidationBus, type InvalidationMessage } from '../src/types'
-import { createTestRedis, realRedisTest } from './helpers/test-redis'
+import { createTestRedis, isRealRedis, realRedisTest } from './helpers/test-redis'
 
 class RecordingLayer implements CacheLayer {
   readonly name: string
@@ -232,6 +232,57 @@ describe('CacheStack', () => {
     await expect(remote.get('list:home')).resolves.toEqual({ version: 2 })
     await expect(cache.get('list:home')).resolves.toEqual({ version: 2 })
     await cache.disconnect()
+  })
+
+  it('returns false for non-CAS layers without expiring their entries', async () => {
+    const layer = new RecordingLayer('custom', 60_000)
+    const cache = new CacheStack([layer])
+    await cache.set('list:home', 'original')
+    const when = vi.fn(() => true)
+
+    await expect(cache.expireByKey('list:home', { when, hard: true })).resolves.toBe(false)
+    expect(when).not.toHaveBeenCalled()
+    await expect(cache.get('list:home')).resolves.toBe('original')
+  })
+
+  it('uses qualified names for conditional expiry and removes soft-expired entries without stale windows', async () => {
+    const layer = new MemoryLayer()
+    const cache = new CacheStack([layer])
+    const scoped = cache.namespace('teams')
+    await scoped.set('home', 1)
+    await cache.set('home', 2)
+
+    await expect(scoped.expireByKey<number>('home', { when: (n) => n === 1 })).resolves.toBe(true)
+    await expect(scoped.getEntry('home')).resolves.toBeNull()
+    await expect(cache.get('home')).resolves.toBe(2)
+  })
+
+  it('conditionally updates and deletes uncompressed Redis entries without repairing unparseable data', async () => {
+    const client = createTestRedis()
+    if (!isRealRedis) {
+      // ioredis-mock passes Buffers as JS objects to Lua, unlike Redis byte strings.
+      // These fixtures are UTF-8; the real-only test exercises arbitrary binary bytes.
+      const evaluate = client.eval.bind(client)
+      const testEval = (script: string, keys: number, ...args: Array<string | Buffer>) =>
+        evaluate(script, keys, ...args.map((arg) => (Buffer.isBuffer(arg) ? arg.toString('utf8') : arg)))
+      vi.spyOn(client, 'eval').mockImplementation(testEval as typeof client.eval)
+    }
+    const layer = new RedisLayer({ client, prefix: 'conditional-data:' })
+    const cache = new CacheStack([layer])
+    const key = 'list:home'
+    const when = vi.fn((value: string) => value === 'before')
+    await expect(cache.expireByKey(key, { when })).resolves.toBe(false)
+    await client.set('conditional-data:list:home', 'not-json')
+    await expect(cache.expireByKey(key, { when, hard: true })).resolves.toBe(false)
+    expect(when).not.toHaveBeenCalled()
+    await expect(client.get('conditional-data:list:home')).resolves.toBe('not-json')
+
+    await cache.set(key, 'before', { ttl: 60_000, staleIfError: 30_000 })
+    await expect(cache.expireByKey(key, { when: () => false })).resolves.toBe(false)
+    await expect(cache.expireByKey(key, { when })).resolves.toBe(true)
+    await expect(cache.getEntry(key)).resolves.toMatchObject({ value: 'before', state: 'stale-if-error' })
+    await expect(cache.expireByKey(key, { when, hard: true })).resolves.toBe(true)
+    await expect(client.get('conditional-data:list:home')).resolves.toBeNull()
   })
 
   realRedisTest.it('compares original compressed Redis bytes atomically and preserves the storage TTL', async () => {
