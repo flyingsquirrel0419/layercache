@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type Redis from 'ioredis'
-import type { CacheSingleFlightCoordinator, CacheSingleFlightExecutionOptions } from '../types'
+import type { CacheSingleFlightCoordinator, CacheSingleFlightExecutionOptions, CacheSingleFlightLease } from '../types'
 
 interface RedisSingleFlightCoordinatorOptions {
   /** Redis client used for lock acquisition, renewal, and release. */
@@ -43,23 +43,22 @@ export class RedisSingleFlightCoordinator implements CacheSingleFlightCoordinato
   async execute<T>(
     key: string,
     options: CacheSingleFlightExecutionOptions,
-    worker: () => Promise<T>,
+    worker: (lease?: CacheSingleFlightLease) => Promise<T>,
     waiter: () => Promise<T>
   ): Promise<T> {
     const lockKey = `${this.prefix}:${encodeURIComponent(key)}`
     const token = randomUUID()
+    const acquireStartedAt = performance.now()
     const acquired = await this.runCommand(`acquire("${key}")`, () =>
       this.client.set(lockKey, token, 'PX', options.leaseMs, 'NX')
     )
 
     if (acquired === 'OK') {
-      const renewTimer = this.startLeaseRenewal(lockKey, token, options)
+      const lease = this.watchLease(key, lockKey, token, options, acquireStartedAt)
       try {
-        return await worker()
+        return await worker(lease)
       } finally {
-        if (renewTimer) {
-          clearInterval(renewTimer)
-        }
+        lease.stop()
         await this.runCommand(`release("${key}")`, () => this.client.eval(RELEASE_SCRIPT, 1, lockKey, token))
       }
     }
@@ -67,23 +66,77 @@ export class RedisSingleFlightCoordinator implements CacheSingleFlightCoordinato
     return waiter()
   }
 
-  private startLeaseRenewal(
+  private watchLease(
+    key: string,
     lockKey: string,
     token: string,
-    options: CacheSingleFlightExecutionOptions
-  ): ReturnType<typeof setInterval> | undefined {
+    options: CacheSingleFlightExecutionOptions,
+    startedAt: number
+  ): CacheSingleFlightLease & { stop(): void } {
+    const controller = new AbortController()
     const renewIntervalMs = options.renewIntervalMs ?? Math.max(100, Math.floor(options.leaseMs / 2))
-    if (renewIntervalMs <= 0 || renewIntervalMs >= options.leaseMs) {
-      return undefined
+    // Time commands from dispatch, not from the reply. Redis could apply the
+    // TTL immediately and the network could delay the response.
+    const usableLeaseMs = options.leaseMs - Math.min(10, options.leaseMs / 10)
+    let expiresAt = startedAt + usableLeaseMs
+    let expiryTimer: ReturnType<typeof setTimeout> | undefined
+    let renewTimer: ReturnType<typeof setInterval> | undefined
+    let renewing = false
+    let stopped = false
+
+    const stop = () => {
+      stopped = true
+      clearTimeout(expiryTimer)
+      clearInterval(renewTimer)
+    }
+    const loseLease = () => {
+      stop()
+      controller.abort(new Error(`Single-flight lease no longer valid for key "${key}".`))
+    }
+    const isActive = () => {
+      if (!stopped && performance.now() >= expiresAt) loseLease()
+      return !stopped
+    }
+    const armExpiry = () => {
+      clearTimeout(expiryTimer)
+      if (!isActive()) return
+      expiryTimer = setTimeout(
+        () => {
+          if (isActive()) armExpiry()
+        },
+        Math.max(1, Math.ceil(expiresAt - performance.now()))
+      )
+      expiryTimer.unref?.()
     }
 
-    const timer = setInterval(() => {
-      void this.runCommand(`renew("${lockKey}")`, () =>
-        this.client.eval(RENEW_SCRIPT, 1, lockKey, token, String(options.leaseMs))
-      ).catch(() => undefined)
-    }, renewIntervalMs)
-    timer.unref?.()
-    return timer
+    armExpiry()
+    if (!stopped && renewIntervalMs > 0 && renewIntervalMs < options.leaseMs) {
+      renewTimer = setInterval(() => {
+        if (renewing || !isActive()) return
+        renewing = true
+        const renewedAt = performance.now()
+        void this.runCommand(`renew("${lockKey}")`, () =>
+          this.client.eval(RENEW_SCRIPT, 1, lockKey, token, String(options.leaseMs))
+        )
+          .then((renewed) => {
+            if (!isActive()) return
+            if (renewed !== 1) {
+              loseLease()
+              return
+            }
+            expiresAt = renewedAt + usableLeaseMs
+            armExpiry()
+          })
+          // A failed renewal cannot extend the last known validity window.
+          .catch(() => undefined)
+          .finally(() => {
+            renewing = false
+          })
+      }, renewIntervalMs)
+      renewTimer.unref?.()
+    }
+
+    return { signal: controller.signal, isActive, stop }
   }
 
   private normalizeCommandTimeoutMs(value: number | undefined): number | undefined {

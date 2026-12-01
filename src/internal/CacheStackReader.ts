@@ -9,6 +9,7 @@ import type {
   CacheRateLimitOptions,
   CacheSingleFlightCoordinator,
   CacheSingleFlightExecutionOptions,
+  CacheSingleFlightLease,
   CacheStackEvents,
   CacheTagIndex,
   CacheWriteOptions,
@@ -32,7 +33,10 @@ const SINGLE_FLIGHT_BACKOFF_FACTOR = 2
 const SINGLE_FLIGHT_BACKOFF_JITTER = 0.2
 const SINGLE_FLIGHT_MAX_POLL_MS = 1_000
 
+export type FetcherMetadata<T> = Omit<CacheFetcherContext<T>, 'signal'>
+
 type ReadMode = 'allow-stale' | 'fresh-only'
+type SingleFlightWorker<T> = (lease?: CacheSingleFlightLease) => Promise<T | undefined>
 
 type ReadHit<T> =
   | {
@@ -44,6 +48,8 @@ type ReadHit<T> =
       layerName: string
     }
   | { found: false; value: undefined; stored: null; state: 'miss' }
+
+class SingleFlightLeaseLostError extends Error {}
 
 interface CacheStackReaderOptions {
   // Direct service objects
@@ -90,7 +96,7 @@ interface CacheStackReaderOptions {
     key: string,
     fetcher: CacheFetcher<T>,
     options?: CacheGetOptions,
-    fetcherContext?: CacheFetcherContext<T>
+    fetcherContext?: FetcherMetadata<T>
   ) => void
 
   // Config values
@@ -110,7 +116,7 @@ interface CacheStackReaderOptions {
 
 export class CacheStackReader {
   private readonly backgroundRefreshes = new Map<string, Promise<void>>()
-  private readonly backgroundRefreshAbort = new Map<string, boolean>()
+  private readonly activeFetchControllers = new Set<AbortController>()
 
   constructor(private readonly options: CacheStackReaderOptions) {}
 
@@ -276,10 +282,15 @@ export class CacheStackReader {
     )
   }
 
-  abortAllRefreshes(): void {
-    for (const key of this.backgroundRefreshAbort.keys()) {
-      this.backgroundRefreshAbort.set(key, true)
+  abortAllFetches(): void {
+    const error = this.disconnectError()
+    for (const controller of this.activeFetchControllers) {
+      controller.abort(error)
     }
+  }
+
+  private disconnectError(): Error {
+    return new Error('CacheStack is disconnecting; cancelling pending fetches.')
   }
 
   getAllRefreshPromises(): Promise<void>[] {
@@ -356,55 +367,79 @@ export class CacheStackReader {
     expectedClearEpoch?: number,
     expectedKeyEpoch?: number,
     initialMissConfirmed = false,
-    fetcherContext: CacheFetcherContext<T> = {
+    fetcherContext: FetcherMetadata<T> = {
       key,
       currentValue: undefined,
       state: 'miss'
-    }
+    },
+    refreshController?: AbortController
   ): Promise<T | undefined> {
     const clearEpoch = expectedClearEpoch ?? this.options.maintenance.currentClearEpoch()
     const keyEpoch = expectedKeyEpoch ?? this.options.maintenance.currentKeyEpoch(key)
-    const fetchTask = async (): Promise<T | undefined> => {
-      const shouldRecheckFreshLayers = !(initialMissConfirmed && this.options.singleFlightCoordinator)
-      if (shouldRecheckFreshLayers) {
-        const secondHit = await this.readFromLayers<T>(key, options, 'fresh-only')
-        if (secondHit.found) {
-          this.options.metricsCollector.increment('hits')
-          return secondHit.value
-        }
-      }
-
-      return this.fetchAndPopulate(key, fetcher, options, clearEpoch, keyEpoch, fetcherContext)
-    }
-
+    // Only the task chosen by the guard registers its controller. Other
+    // callers merely wait on that task and cannot cancel it themselves.
+    let controller: AbortController | undefined = refreshController
     const singleFlightTask = async (): Promise<T | undefined> => {
-      if (!this.options.singleFlightCoordinator) {
-        return fetchTask()
+      const taskController = controller ?? new AbortController()
+      controller = taskController
+      const { signal } = taskController
+      if (this.options.isDisconnecting()) taskController.abort(this.disconnectError())
+      signal.throwIfAborted()
+
+      const populate: SingleFlightWorker<T> = (lease) =>
+        this.fetchAndPopulate(key, fetcher, options, clearEpoch, keyEpoch, { ...fetcherContext, signal }, lease)
+      const fetchTask: SingleFlightWorker<T> = async (lease) => {
+        signal.throwIfAborted()
+        const shouldRecheckFreshLayers = !(initialMissConfirmed && this.options.singleFlightCoordinator)
+        if (shouldRecheckFreshLayers) {
+          const secondHit = await this.readFromLayers<T>(key, options, 'fresh-only')
+          if (secondHit.found) {
+            this.options.metricsCollector.increment('hits')
+            return secondHit.value
+          }
+        }
+        return populate(lease)
       }
 
+      this.activeFetchControllers.add(taskController)
       try {
-        return await this.options.singleFlightCoordinator.execute(
-          key,
-          this.resolveSingleFlightOptions(),
-          fetchTask,
-          () => this.waitForFreshValue(key, fetcher, options, clearEpoch, keyEpoch, fetcherContext)
-        )
-      } catch (error) {
-        if (!this.options.isGracefulDegradationEnabled()) {
-          throw error
-        }
+        const coordinator = this.options.singleFlightCoordinator
+        if (!coordinator) return await fetchTask()
 
-        this.options.metricsCollector.increment('degradedOperations')
-        this.options.logger.warn?.('single-flight-coordinator-degraded', {
-          key,
-          error: this.options.formatError(error)
-        })
-        this.options.emitError('single-flight', {
-          key,
-          degraded: true,
-          error: this.options.formatError(error)
-        })
-        return fetchTask()
+        const execute = (worker: SingleFlightWorker<T>, waiter: () => Promise<T | undefined>) =>
+          coordinator.execute(
+            key,
+            this.resolveSingleFlightOptions(),
+            (lease) => this.withLeaseSignal(lease, taskController, () => worker(lease)),
+            waiter
+          )
+        try {
+          return await execute(fetchTask, () => this.waitForFreshValue(key, signal, options, populate, execute))
+        } catch (error) {
+          // A revoked lease or cancelled operation must not fall back to
+          // another origin fetch outside the coordinator.
+          if (
+            signal.aborted ||
+            error instanceof SingleFlightLeaseLostError ||
+            !this.options.isGracefulDegradationEnabled()
+          ) {
+            throw error
+          }
+
+          this.options.metricsCollector.increment('degradedOperations')
+          this.options.logger.warn?.('single-flight-coordinator-degraded', {
+            key,
+            error: this.options.formatError(error)
+          })
+          this.options.emitError('single-flight', {
+            key,
+            degraded: true,
+            error: this.options.formatError(error)
+          })
+          return await fetchTask()
+        }
+      } finally {
+        this.activeFetchControllers.delete(taskController)
       }
     }
 
@@ -412,20 +447,34 @@ export class CacheStackReader {
       return singleFlightTask()
     }
 
-    return this.options.stampedeGuard.execute(key, singleFlightTask)
+    return this.options.stampedeGuard.execute(key, singleFlightTask, (error) => controller?.abort(error))
+  }
+
+  private async withLeaseSignal<T>(
+    lease: CacheSingleFlightLease | undefined,
+    controller: AbortController,
+    worker: () => Promise<T>
+  ): Promise<T> {
+    const signal = lease?.signal
+    if (!signal) return worker()
+
+    const abort = () => controller.abort(signal.reason)
+    if (signal.aborted) abort()
+    else signal.addEventListener('abort', abort, { once: true })
+    try {
+      controller.signal.throwIfAborted()
+      return await worker()
+    } finally {
+      signal.removeEventListener('abort', abort)
+    }
   }
 
   private async waitForFreshValue<T>(
     key: string,
-    fetcher: CacheFetcher<T>,
-    options?: CacheGetOptions,
-    expectedClearEpoch?: number,
-    expectedKeyEpoch?: number,
-    fetcherContext: CacheFetcherContext<T> = {
-      key,
-      currentValue: undefined,
-      state: 'miss'
-    },
+    signal: AbortSignal,
+    options: CacheGetOptions | undefined,
+    populate: SingleFlightWorker<T>,
+    execute: (worker: SingleFlightWorker<T>, waiter: () => Promise<T | undefined>) => Promise<T | undefined>,
     deadline?: number,
     coordinatorRetries = 0
   ): Promise<T | undefined> {
@@ -438,6 +487,7 @@ export class CacheStackReader {
     this.options.emit('stampede-dedupe', { key })
 
     while (Date.now() < operationDeadline) {
+      signal.throwIfAborted()
       const hit = await this.readFromLayers<T>(key, options, 'fresh-only')
       if (hit.found) {
         this.options.metricsCollector.increment('hits')
@@ -452,25 +502,13 @@ export class CacheStackReader {
       nextPollMs = Math.min(nextPollMs * SINGLE_FLIGHT_BACKOFF_FACTOR, SINGLE_FLIGHT_MAX_POLL_MS, timeoutMs)
     }
 
-    if (!this.options.singleFlightCoordinator || coordinatorRetries >= 1) {
+    signal.throwIfAborted()
+    if (coordinatorRetries >= 1) {
       throw new Error(`Single-flight wait timed out after ${timeoutMs}ms for key "${key}".`)
     }
 
-    return this.options.singleFlightCoordinator.execute(
-      key,
-      this.resolveSingleFlightOptions(),
-      () => this.fetchAndPopulate(key, fetcher, options, expectedClearEpoch, expectedKeyEpoch, fetcherContext),
-      () =>
-        this.waitForFreshValue(
-          key,
-          fetcher,
-          options,
-          expectedClearEpoch,
-          expectedKeyEpoch,
-          fetcherContext,
-          operationDeadline,
-          coordinatorRetries + 1
-        )
+    return execute(populate, () =>
+      this.waitForFreshValue(key, signal, options, populate, execute, operationDeadline, coordinatorRetries + 1)
     )
   }
 
@@ -482,15 +520,14 @@ export class CacheStackReader {
   private async fetchAndPopulate<T>(
     key: string,
     fetcher: CacheFetcher<T>,
-    options?: CacheGetOptions,
-    expectedClearEpoch?: number,
-    expectedKeyEpoch?: number,
-    fetcherContext: CacheFetcherContext<T> = {
-      key,
-      currentValue: undefined,
-      state: 'miss'
-    }
+    options: CacheGetOptions | undefined,
+    expectedClearEpoch: number,
+    expectedKeyEpoch: number,
+    fetcherContext: CacheFetcherContext<T>,
+    lease?: CacheSingleFlightLease
   ): Promise<T | undefined> {
+    const { signal } = fetcherContext
+    signal.throwIfAborted()
     const circuitBreakerOptions = options?.circuitBreaker ?? this.options.circuitBreaker
     const breakerKey = this.resolveCircuitBreakerKey(key, circuitBreakerOptions)
     this.options.circuitBreakerManager.assertClosed(breakerKey, circuitBreakerOptions)
@@ -502,15 +539,28 @@ export class CacheStackReader {
       fetched = await this.options.fetchRateLimiter.schedule(
         options?.fetcherRateLimit ?? this.options.fetcherRateLimit,
         { key, fetcher },
-        () => fetcher(fetcherContext)
+        () => {
+          // The operation can be cancelled while queued in the rate limiter.
+          if (lease?.isActive() === false && !signal.aborted) {
+            throw new SingleFlightLeaseLostError(`Single-flight lease no longer valid for key "${key}".`)
+          }
+          signal.throwIfAborted()
+          return fetcher(fetcherContext)
+        }
       )
-      this.options.circuitBreakerManager.recordSuccess(breakerKey)
+      if (!signal.aborted && lease?.isActive() !== false) this.options.circuitBreakerManager.recordSuccess(breakerKey)
       this.options.logger.debug?.('fetch', { key, durationMs: Date.now() - fetchStart })
     } catch (error) {
-      if (!(error instanceof FetchRateLimitError)) {
+      if (!signal.aborted && lease?.isActive() !== false && !(error instanceof FetchRateLimitError)) {
         this.options.recordCircuitFailure(key, breakerKey, circuitBreakerOptions, error)
       }
       throw error
+    }
+
+    // Cancellation is cooperative; an ignoring fetcher can still resolve,
+    // but its abandoned result must not populate the cache.
+    if (signal.aborted || lease?.isActive() === false) {
+      return fetched === null && !this.shouldCacheNullValues(options) ? undefined : fetched
     }
 
     if (fetched === undefined || (fetched === null && !this.shouldCacheNullValues(options))) {
@@ -589,7 +639,7 @@ export class CacheStackReader {
     key: string,
     fetcher: CacheFetcher<T>,
     options?: CacheGetOptions,
-    fetcherContext?: CacheFetcherContext<T>
+    fetcherContext?: FetcherMetadata<T>
   ): void {
     this.scheduleBackgroundRefresh(key, fetcher, options, fetcherContext)
   }
@@ -598,7 +648,7 @@ export class CacheStackReader {
     key: string,
     fetcher: CacheFetcher<T>,
     options?: CacheGetOptions,
-    fetcherContext: CacheFetcherContext<T> = {
+    fetcherContext: FetcherMetadata<T> = {
       key,
       currentValue: undefined,
       state: 'miss'
@@ -615,56 +665,43 @@ export class CacheStackReader {
 
     const clearEpoch = this.options.maintenance.currentClearEpoch()
     const keyEpoch = this.options.maintenance.currentKeyEpoch(key)
-    this.backgroundRefreshAbort.set(key, false)
+    const controller = new AbortController()
+    let timeoutError: Error | undefined
     const refresh = (async () => {
       this.options.metricsCollector.increment('refreshes')
       try {
-        if (this.backgroundRefreshAbort.get(key)) return
-        await this.runBackgroundRefresh(key, fetcher, options, clearEpoch, keyEpoch, fetcherContext)
+        await this.fetchWithGuards(key, fetcher, options, clearEpoch, keyEpoch, false, fetcherContext, controller)
       } catch (error) {
-        if (this.backgroundRefreshAbort.get(key)) return
+        if (this.options.isDisconnecting() || (timeoutError && controller.signal.reason === timeoutError)) return
         this.options.metricsCollector.increment('refreshErrors')
         this.options.logger.warn?.('background-refresh-error', {
           key,
           error: this.options.formatError(error)
         })
-      } finally {
-        if (this.backgroundRefreshes.get(key) === refresh) {
-          this.backgroundRefreshes.delete(key)
-          this.backgroundRefreshAbort.delete(key)
-        }
       }
-    })()
+    })().finally(() => {
+      if (this.backgroundRefreshes.get(key) === refresh) {
+        this.backgroundRefreshes.delete(key)
+      }
+    })
 
     this.backgroundRefreshes.set(key, refresh)
     const timeoutMs = this.options.backgroundRefreshTimeoutMs ?? DEFAULT_BACKGROUND_REFRESH_TIMEOUT_MS
     void this.options
       .withTimeout(refresh, timeoutMs, () => {
-        return new Error(`Background refresh timed out after ${timeoutMs}ms for key "${key}".`)
+        const error = new Error(`Background refresh timed out after ${timeoutMs}ms for key "${key}".`)
+        if (!controller.signal.aborted) {
+          timeoutError = error
+          controller.abort(error)
+          this.options.metricsCollector.increment('refreshErrors')
+          this.options.logger.warn?.('background-refresh-timeout', {
+            key,
+            error: this.options.formatError(error)
+          })
+        }
+        return error
       })
-      .catch((error) => {
-        if (this.backgroundRefreshAbort.get(key)) return
-        this.options.metricsCollector.increment('refreshErrors')
-        this.options.logger.warn?.('background-refresh-timeout', {
-          key,
-          error: this.options.formatError(error)
-        })
-      })
-  }
-
-  private async runBackgroundRefresh<T>(
-    key: string,
-    fetcher: CacheFetcher<T>,
-    options?: CacheGetOptions,
-    expectedClearEpoch?: number,
-    expectedKeyEpoch?: number,
-    fetcherContext: CacheFetcherContext<T> = {
-      key,
-      currentValue: undefined,
-      state: 'miss'
-    }
-  ): Promise<void> {
-    await this.fetchWithGuards(key, fetcher, options, expectedClearEpoch, expectedKeyEpoch, false, fetcherContext)
+      .catch(() => undefined)
   }
 
   async runApplyFreshReadPolicies<T>(
@@ -717,7 +754,7 @@ export class CacheStackReader {
     }
   }
 
-  private createFetcherContext<T>(key: string, hit: Extract<ReadHit<T>, { found: true }>): CacheFetcherContext<T> {
+  private createFetcherContext<T>(key: string, hit: Extract<ReadHit<T>, { found: true }>): FetcherMetadata<T> {
     return {
       key,
       currentValue: hit.value,

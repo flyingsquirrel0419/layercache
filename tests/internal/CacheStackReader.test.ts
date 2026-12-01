@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { CacheWriteKind } from '../../src/internal/CacheStackLayerWriter'
 import { CacheStackMaintenance } from '../../src/internal/CacheStackMaintenance'
-import { CacheStackReader } from '../../src/internal/CacheStackReader'
+import { CacheStackReader, type FetcherMetadata } from '../../src/internal/CacheStackReader'
 import { CircuitBreakerManager } from '../../src/internal/CircuitBreakerManager'
 import { FetchRateLimiter } from '../../src/internal/FetchRateLimiter'
 import { MetricsCollector } from '../../src/internal/MetricsCollector'
@@ -9,7 +9,7 @@ import { createStoredValueEnvelope } from '../../src/internal/StoredValue'
 import { TtlResolver } from '../../src/internal/TtlResolver'
 import { TagIndex } from '../../src/invalidation/TagIndex'
 import { StampedeGuard } from '../../src/stampede/StampedeGuard'
-import type { CacheFetcherContext, CacheGetOptions, CacheLayer } from '../../src/types'
+import type { CacheGetOptions, CacheLayer } from '../../src/types'
 
 // --- Mock helpers ---
 
@@ -409,6 +409,7 @@ describe('CacheStackReader', () => {
       expect(fetcher).toHaveBeenCalledWith({
         key: 'key:1',
         currentValue: 'stale-data',
+        signal: expect.any(AbortSignal),
         state: 'stale-while-revalidate',
         layer: 'L0'
       })
@@ -449,6 +450,7 @@ describe('CacheStackReader', () => {
       expect(fetcher).toHaveBeenCalledWith({
         key: 'key:1',
         currentValue: 'stale-for-error',
+        signal: expect.any(AbortSignal),
         state: 'stale-if-error',
         layer: 'L0'
       })
@@ -499,6 +501,7 @@ describe('CacheStackReader', () => {
       expect(fetcher).toHaveBeenCalledWith({
         key: 'key:1',
         currentValue: undefined,
+        signal: expect.any(AbortSignal),
         state: 'miss'
       })
     })
@@ -653,7 +656,7 @@ describe('CacheStackReader', () => {
       const fetcher = vi.fn(async () => 'data')
 
       await reader.getPrepared('key:1', fetcher)
-      expect(spy).toHaveBeenCalledWith('key:1', expect.any(Function))
+      expect(spy).toHaveBeenCalledWith('key:1', expect.any(Function), expect.any(Function))
     })
 
     it('falls back to direct fetch when stampedePrevention is false', async () => {
@@ -850,19 +853,22 @@ describe('CacheStackReader', () => {
       expect(reader.activeRefreshCount).toBe(1)
     })
 
-    it('abortAllRefreshes sets abort flags', async () => {
+    it('abortAllFetches aborts the signal of a running background refresh', async () => {
       const { reader, options } = createReader()
-      const fetcher = vi.fn(async () => {
-        await new Promise((r) => setTimeout(r, 200))
+      let observedSignal: AbortSignal | undefined
+      const fetcher = vi.fn(async ({ signal }: { signal: AbortSignal }) => {
+        observedSignal = signal
+        await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
         return 'data'
       })
 
       reader.runScheduleBackgroundRefresh('key:1', fetcher)
       expect(reader.activeRefreshCount).toBe(1)
-
-      reader.abortAllRefreshes()
-      // Wait for refresh to complete after abort
+      await vi.waitFor(() => expect(observedSignal?.aborted).toBe(false))
+      reader.abortAllFetches()
       await Promise.all(reader.getAllRefreshPromises())
+      expect(observedSignal?.aborted).toBe(true)
+      expect(options.storeEntry).not.toHaveBeenCalled()
       expect(reader.activeRefreshCount).toBe(0)
     })
 
@@ -975,7 +981,7 @@ describe('CacheStackReader', () => {
         currentValue: 'ahead',
         state: 'fresh',
         layer: 'L0'
-      } satisfies CacheFetcherContext<string>)
+      } satisfies FetcherMetadata<string>)
     })
   })
 

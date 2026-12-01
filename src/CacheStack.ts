@@ -19,7 +19,7 @@ import {
 import { CacheStackInvalidationSupport } from './internal/CacheStackInvalidationSupport'
 import { CacheStackLayerWriter, type CacheWriteFence, type CacheWriteKind } from './internal/CacheStackLayerWriter'
 import { CacheStackMaintenance } from './internal/CacheStackMaintenance'
-import { CacheStackReader } from './internal/CacheStackReader'
+import { CacheStackReader, type FetcherMetadata } from './internal/CacheStackReader'
 import {
   resolveRecoverableLayerFailure,
   shouldSkipLayer as shouldSkipDegradedLayer
@@ -55,7 +55,6 @@ import {
   type CacheEntryWriteKind,
   type CacheEntryWriteOptions,
   type CacheFetcher,
-  type CacheFetcherContext,
   type CacheGetOptions,
   type CacheHealthCheckResult,
   type CacheHitRateSnapshot,
@@ -301,7 +300,7 @@ export class CacheStack extends EventEmitter {
         key: string,
         fetcher: CacheFetcher<T>,
         options?: CacheGetOptions,
-        fetcherContext?: CacheFetcherContext<T>
+        fetcherContext?: FetcherMetadata<T>
       ) => this.scheduleBackgroundRefresh(key, fetcher, options, fetcherContext),
       stampedePrevention: options.stampedePrevention,
       singleFlightCoordinator: options.singleFlightCoordinator,
@@ -1145,10 +1144,10 @@ export class CacheStack extends EventEmitter {
       this.isDisconnecting = true
       this.disconnectPromise = (async () => {
         await this.startup
+        this.reader.abortAllFetches()
         await this.unsubscribeInvalidation?.()
         await this.flushWriteBehindQueue()
         await this.maintenance.waitForGenerationCleanup()
-        this.reader.abortAllRefreshes()
         await Promise.allSettled(
           this.reader.getAllRefreshPromises().map((promise) => {
             let timer: ReturnType<typeof setTimeout> | undefined
@@ -1700,7 +1699,7 @@ export class CacheStack extends EventEmitter {
     key: string,
     fetcher: CacheFetcher<T>,
     options?: CacheGetOptions,
-    fetcherContext?: CacheFetcherContext<T>
+    fetcherContext?: FetcherMetadata<T>
   ): void {
     this.reader.runScheduleBackgroundRefresh(key, fetcher, options, fetcherContext)
   }
