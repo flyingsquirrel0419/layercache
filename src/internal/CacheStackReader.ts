@@ -17,11 +17,17 @@ import type {
   CacheWriteOptions,
   LayerTtlMap
 } from '../types'
+import { serializeKeyPart } from './CacheKeySerialization'
 import type { CacheWriteFence, CacheWriteKind } from './CacheStackLayerWriter'
 import type { CacheStackMaintenance } from './CacheStackMaintenance'
 import { planFreshReadPolicies, shouldStartBackgroundRefresh } from './CacheStackRuntimePolicy'
 import type { CircuitBreakerManager } from './CircuitBreakerManager'
 import type { FailureBackoff } from './FailureBackoff'
+import {
+  type ConditionalCacheDelete,
+  captureConditionalDelete,
+  supportsConditionalDelete
+} from './ConditionalCacheDelete'
 import type { FetchRateLimiter } from './FetchRateLimiter'
 import { FetchRateLimitError } from './FetchRateLimiter'
 import type { MetricsCollector } from './MetricsCollector'
@@ -51,6 +57,18 @@ type ReadHit<T> =
   | { found: false; value: undefined; stored: null; state: 'miss' }
 
 class SingleFlightLeaseLostError extends Error {}
+// Distinguishes a failure that must not be retried through coordinator
+// degradation or caught by stale-if-error. Only the original error is public.
+class EvictingFetcherError extends Error {
+  constructor(readonly original: unknown) {
+    super('Fetcher error rejected by evictOnError', { cause: original })
+  }
+}
+
+interface EvictionSnapshot {
+  locals: Array<{ layer: CacheLayer; stored: unknown }>
+  shared: ConditionalCacheDelete[]
+}
 
 interface CacheStackReaderOptions {
   // Direct service objects
@@ -78,6 +96,7 @@ interface CacheStackReaderOptions {
     options?: CacheWriteOptions,
     fence?: CacheWriteFence
   ) => Promise<boolean>
+  evictEntry: (key: string, layers: CacheLayer[]) => Promise<void>
   recordCircuitFailure: (
     key: string,
     breakerKey: string,
@@ -182,6 +201,7 @@ export class CacheStackReader {
         } else {
           this.options.metricsCollector.increment('refreshErrors')
         }
+        if (error instanceof EvictingFetcherError) throw error.original
         this.options.metricsCollector.increment('staleHits')
         this.options.logger.debug?.('stale-if-error', {
           key: normalizedKey,
@@ -196,19 +216,23 @@ export class CacheStackReader {
       return undefined
     }
 
-    return this.fetchWithGuards(
-      normalizedKey,
-      fetcher,
-      options,
-      operationFence.clearEpoch,
-      operationFence.keyEpoch,
-      true,
-      {
-        key: normalizedKey,
-        currentValue: undefined,
-        state: 'miss'
-      }
-    )
+    try {
+      return await this.fetchWithGuards(
+        normalizedKey,
+        fetcher,
+        options,
+        operationFence.clearEpoch,
+        operationFence.keyEpoch,
+        true,
+        {
+          key: normalizedKey,
+          currentValue: undefined,
+          state: 'miss'
+        }
+      )
+    } catch (error) {
+      throw error instanceof EvictingFetcherError ? error.original : error
+    }
   }
 
   async readLayerEntry(layer: CacheLayer, key: string): Promise<unknown | null> {
@@ -436,6 +460,7 @@ export class CacheStackReader {
           if (
             signal.aborted ||
             error instanceof CacheFailureBackoffError ||
+            error instanceof EvictingFetcherError ||
             (this.options.failureBackoff && workerFailed && Object.is(error, workerError)) ||
             error instanceof SingleFlightLeaseLostError ||
             !this.options.isGracefulDegradationEnabled()
@@ -556,6 +581,9 @@ export class CacheStackReader {
     const fetchStart = Date.now()
     let fetched: T
     let backoffToken: string | undefined
+    let fetcherFailed = false
+    let snapshot: EvictionSnapshot | undefined
+    const evictionPredicate = options?.evictOnError
 
     try {
       fetched = await this.options.fetchRateLimiter.schedule(rateLimit, { key, fetcher }, async () => {
@@ -571,7 +599,16 @@ export class CacheStackReader {
           assertActive()
           this.options.metricsCollector.increment('fetches')
         }
-        return fetcher(fetcherContext)
+        if (evictionPredicate && fetcherContext.state !== 'miss') {
+          snapshot = await this.readEvictionSnapshot(key)
+          assertActive()
+        }
+        try {
+          return await fetcher(fetcherContext)
+        } catch (error) {
+          fetcherFailed = true
+          throw error
+        }
       })
       if (!signal.aborted && lease?.isActive() !== false) this.options.circuitBreakerManager.recordSuccess(breakerKey)
       this.options.logger.debug?.('fetch', { key, durationMs: Date.now() - fetchStart })
@@ -587,6 +624,16 @@ export class CacheStackReader {
           await failureBackoff.record(key, backoffToken)
         }
         this.options.recordCircuitFailure(key, breakerKey, circuitBreakerOptions, error)
+      }
+      if (!signal.aborted && lease?.isActive() !== false && fetcherFailed && evictionPredicate && this.shouldEvictOnError(key, evictionPredicate, error)) {
+        try {
+          if (snapshot) {
+            await this.evictUnchangedEntry(key, snapshot, expectedClearEpoch, expectedKeyEpoch)
+          }
+        } catch (evictionError) {
+          this.options.emitError('evict-on-error', { key, error: this.options.formatError(evictionError) })
+        }
+        throw new EvictingFetcherError(error)
       }
       throw error
     }
@@ -657,6 +704,75 @@ export class CacheStackReader {
     return fetched
   }
 
+  private shouldEvictOnError(key: string, predicate: (error: unknown) => boolean, error: unknown): boolean {
+    try {
+      return predicate(error) === true
+    } catch (predicateError) {
+      this.options.logger.warn?.('evictOnError-error', {
+        key,
+        error: this.options.formatError(predicateError)
+      })
+      return false
+    }
+  }
+
+  private async readEvictionSnapshot(key: string): Promise<EvictionSnapshot | undefined> {
+    const layers = this.options.layers
+    if (layers.some((layer) => this.options.shouldSkipLayer(layer))) return undefined
+
+    // Only explicitly process-local layers can use the local write queue for
+    // safety. Never issue an unconditional delete to a shared custom backend.
+    if (layers.some((layer) => layer.isLocal !== true && !supportsConditionalDelete(layer))) {
+      this.options.logger.warn?.('evictOnError-unverifiable-shared-layer', { key })
+      return undefined
+    }
+
+    try {
+      const snapshot: EvictionSnapshot = { locals: [], shared: [] }
+      await Promise.all(
+        layers.map(async (layer) => {
+          if (supportsConditionalDelete(layer)) {
+            snapshot.shared.push(await layer[captureConditionalDelete](key))
+          } else {
+            const stored = layer.getEntry ? await layer.getEntry(key) : await layer.get(key)
+            snapshot.locals.push({ layer, stored })
+          }
+        })
+      )
+      return snapshot
+    } catch (error) {
+      this.options.logger.warn?.('evictOnError-snapshot-error', { key, error: this.options.formatError(error) })
+      return undefined
+    }
+  }
+
+  private async evictUnchangedEntry(
+    key: string,
+    before: EvictionSnapshot,
+    clearEpoch?: number,
+    keyEpoch?: number
+  ): Promise<void> {
+    if (!before.locals.some(({ stored }) => stored !== null) && !before.shared.some(({ existed }) => existed)) return
+
+    await this.options.maintenance.runSerializedWrites([key], async () => {
+      const isOutdated = () => this.options.maintenance.isWriteOutdated(key, clearEpoch, keyEpoch)
+      if (isOutdated()) return
+      for (const { layer, stored } of before.locals) {
+        if (this.options.shouldSkipLayer(layer)) return
+        const current = layer.getEntry ? await layer.getEntry(key) : await layer.get(key)
+        if (current !== null && !sameStoredEntry(stored, current)) return
+      }
+      for (const captured of before.shared) {
+        if (isOutdated() || !(await captured.deleteIfUnchanged())) return
+      }
+      if (isOutdated()) return
+      await this.options.evictEntry(
+        key,
+        before.locals.map(({ layer }) => layer)
+      )
+    })
+  }
+
   private resolveCircuitBreakerKey(key: string, options: CacheCircuitBreakerOptions | undefined): string {
     if (!options) {
       return `key:${key}`
@@ -714,7 +830,7 @@ export class CacheStackReader {
         this.options.metricsCollector.increment('refreshErrors')
         this.options.logger.warn?.('background-refresh-error', {
           key,
-          error: this.options.formatError(error)
+          error: this.options.formatError(error instanceof EvictingFetcherError ? error.original : error)
         })
       }
     })().finally(() => {
@@ -821,5 +937,15 @@ export class CacheStackReader {
 
   private isNegativeStoredValue(stored: unknown): boolean {
     return isStoredValueEnvelope(stored) && stored.kind === 'empty'
+  }
+}
+
+function sameStoredEntry(previous: unknown, current: unknown): boolean {
+  if (Object.is(previous, current)) return true
+  try {
+    return serializeKeyPart(previous) === serializeKeyPart(current)
+  } catch {
+    // A custom serializer may return values that cannot be compared safely.
+    return false
   }
 }

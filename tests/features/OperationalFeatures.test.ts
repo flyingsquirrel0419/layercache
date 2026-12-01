@@ -13,7 +13,7 @@ import type {
   InvalidationBus,
   InvalidationMessage
 } from '../../src/types'
-import { createTestRedis } from '../helpers/test-redis'
+import { createTestRedis, isRealRedis } from '../helpers/test-redis'
 
 class FailingSetLayer implements CacheLayer {
   readonly name = 'failing'
@@ -135,6 +135,22 @@ class ImmediateWorkerCoordinator implements CacheSingleFlightCoordinator {
   ): Promise<T> {
     return worker()
   }
+}
+
+// ioredis-mock's Lua bridge sees Buffers as JS objects rather than Redis byte
+// strings. Its eviction fixtures store plain UTF-8, so adapt only the mock.
+function createEvictionTestRedis(beforeEval?: () => Promise<void>): Redis {
+  const redis = createTestRedis()
+  if (!isRealRedis || beforeEval) {
+    const evalRedis = redis.eval.bind(redis)
+    const evalWithTestArgs = async (script: string, keys: number, ...args: Array<string | Buffer>) => {
+      await beforeEval?.()
+      const wireArgs = isRealRedis ? args : args.map((arg) => (Buffer.isBuffer(arg) ? arg.toString('utf8') : arg))
+      return evalRedis(script, keys, ...wireArgs)
+    }
+    vi.spyOn(redis, 'eval').mockImplementation(evalWithTestArgs as typeof redis.eval)
+  }
+  return redis
 }
 
 class InMemoryInvalidationBus implements InvalidationBus {
@@ -382,6 +398,197 @@ describe('operational features', () => {
 
     expect(attempts).toBe(1)
     expect(cache.getMetrics().refreshErrors).toBe(1)
+  })
+
+  it('evicts from memory and Redis, invalidates peer L1, and rejects with the original fetcher error', async () => {
+    const redis = createEvictionTestRedis()
+    const memoryA = new MemoryLayer({ ttl: 60_000 })
+    const memoryB = new MemoryLayer({ ttl: 60_000 })
+    const shared = new RedisLayer({
+      client: redis,
+      prefix: 'cache:evict-on-error:',
+      compression: isRealRedis ? 'gzip' : undefined,
+      compressionThreshold: 1
+    })
+    const invalidationBus = new InMemoryInvalidationBus()
+    const publish = vi.spyOn(invalidationBus, 'publish')
+    const cacheA = new CacheStack([memoryA, shared], {
+      invalidationBus,
+      singleFlightCoordinator: new RedisSingleFlightCoordinator({ client: redis }),
+      gracefulDegradation: true
+    })
+    const cacheB = new CacheStack([memoryB, shared], { invalidationBus })
+    const originError = new Error('404: not found')
+    const fetcher = vi.fn(async () => {
+      throw originError
+    })
+    const evictOnError = vi.fn((error: unknown) => error === originError)
+    const clock = vi.spyOn(Date, 'now')
+    const now = Date.now()
+
+    try {
+      clock.mockReturnValue(now)
+      await cacheA.set('item', 'old', { ttl: 1_000, staleIfError: 60_000, tags: ['items'] })
+      await expect(cacheB.get('item')).resolves.toBe('old')
+      clock.mockReturnValue(now + 1_001)
+
+      await expect(cacheA.get('item', fetcher, { evictOnError })).rejects.toBe(originError)
+      expect(fetcher).toHaveBeenCalledTimes(1)
+      expect(evictOnError).toHaveBeenCalledExactlyOnceWith(originError)
+      expect(publish).toHaveBeenCalledWith(expect.objectContaining({ operation: 'delete', keys: ['item'] }))
+      await expect(memoryA.getEntry('item')).resolves.toBeNull()
+      await expect(memoryB.getEntry('item')).resolves.toBeNull()
+      await expect(shared.getEntry('item')).resolves.toBeNull()
+      expect(cacheA.getMetrics()).toMatchObject({ staleHits: 0, refreshErrors: 1 })
+    } finally {
+      clock.mockRestore()
+      await cacheA.disconnect()
+      await cacheB.disconnect()
+    }
+  })
+
+  it('serves stale for fetcher errors not selected by the predicate', async () => {
+    const cache = new CacheStack([new MemoryLayer({ ttl: 60_000 })])
+    const originError = new Error('503: retry later')
+    const fetcher = async () => {
+      throw originError
+    }
+    const evictOnError = vi.fn(() => false)
+    const clock = vi.spyOn(Date, 'now')
+    const now = Date.now()
+    try {
+      clock.mockReturnValue(now)
+      await cache.set('item', 'old', { ttl: 1_000, staleIfError: 60_000 })
+      clock.mockReturnValue(now + 1_001)
+
+      await expect(cache.mget([{ key: 'item', fetch: fetcher, options: { evictOnError } }])).resolves.toEqual(['old'])
+      expect(evictOnError).toHaveBeenCalledExactlyOnceWith(originError)
+      await expect(cache.get('item')).resolves.toBe('old')
+    } finally {
+      clock.mockRestore()
+      await cache.disconnect()
+    }
+  })
+
+  it('evicts after a matching background refresh error and misses on the next read', async () => {
+    const layer = new MemoryLayer({ ttl: 60_000 })
+    const cache = new CacheStack([layer])
+    const originError = new Error('410: gone')
+    const evictOnError = vi.fn(() => true)
+    const clock = vi.spyOn(Date, 'now')
+    const now = Date.now()
+    try {
+      clock.mockReturnValue(now)
+      await cache.set('item', 'old', { ttl: 1_000, staleWhileRevalidate: 60_000, staleIfError: 60_000 })
+      clock.mockReturnValue(now + 1_001)
+      await expect(
+        cache.get(
+          'item',
+          async () => {
+            throw originError
+          },
+          { evictOnError }
+        )
+      ).resolves.toBe('old')
+      await vi.waitFor(() => expect(cache.getStats().backgroundRefreshes).toBe(0))
+
+      expect(evictOnError).toHaveBeenCalledExactlyOnceWith(originError)
+      await expect(layer.getEntry('item')).resolves.toBeNull()
+      await expect(cache.get('item')).resolves.toBeUndefined()
+    } finally {
+      clock.mockRestore()
+      await cache.disconnect()
+    }
+  })
+
+  it('preserves a new Redis value even when the writer wins immediately before the compare-and-delete', async () => {
+    let raceRedisDelete: (() => Promise<void>) | undefined
+    const redis = createEvictionTestRedis(async () => raceRedisDelete?.())
+    const shared = new RedisLayer({ client: redis, prefix: 'cache:eviction-race:' })
+    const invalidationBus = new InMemoryInvalidationBus()
+    const publish = vi.spyOn(invalidationBus, 'publish')
+    const cacheA = new CacheStack([new MemoryLayer({ ttl: 60_000 }), shared], { invalidationBus })
+    const cacheB = new CacheStack([shared])
+    const originError = new Error('404: previous version')
+    const clock = vi.spyOn(Date, 'now')
+    const now = Date.now()
+    try {
+      clock.mockReturnValue(now)
+      await cacheA.set('item', 'old', { ttl: 1_000, staleIfError: 60_000 })
+      clock.mockReturnValue(now + 1_001)
+      raceRedisDelete = async () => {
+        await cacheB.set('item', 'replacement', { ttl: 1_000, staleIfError: 60_000 })
+        clock.mockReturnValue(now + 2_002)
+      }
+
+      await expect(
+        cacheA.get(
+          'item',
+          async () => {
+            throw originError
+          },
+          { evictOnError: () => true }
+        )
+      ).rejects.toBe(originError)
+
+      await expect(shared.get('item')).resolves.toBe('replacement')
+      expect(publish).not.toHaveBeenCalledWith(expect.objectContaining({ operation: 'delete' }))
+    } finally {
+      clock.mockRestore()
+      await cacheA.disconnect()
+      await cacheB.disconnect()
+    }
+  })
+
+  it('does not issue unconditional deletes on a shared backend without compare-and-delete', async () => {
+    const layer = new BulkLayer()
+    const cache = new CacheStack([layer])
+    const deleteEntry = vi.spyOn(layer, 'delete')
+    const originError = new Error('404: cannot verify ownership')
+    const clock = vi.spyOn(Date, 'now')
+    const now = Date.now()
+
+    try {
+      clock.mockReturnValue(now)
+      await cache.set('item', 'old', { ttl: 1_000, staleIfError: 60_000 })
+      clock.mockReturnValue(now + 1_001)
+
+      await expect(
+        cache.get(
+          'item',
+          async () => {
+            throw originError
+          },
+          { evictOnError: () => true }
+        )
+      ).rejects.toBe(originError)
+      expect(deleteEntry).not.toHaveBeenCalled()
+    } finally {
+      clock.mockRestore()
+      await cache.disconnect()
+    }
+  })
+
+  it('does not classify coordinator errors as fetcher errors', async () => {
+    const cache = new CacheStack([new MemoryLayer({ ttl: 60_000 })], {
+      singleFlightCoordinator: new ThrowingCoordinator(new Error('Redis unavailable'))
+    })
+    const evictOnError = vi.fn(() => true)
+    const fetcher = vi.fn(async () => 'new')
+    const clock = vi.spyOn(Date, 'now')
+    const now = Date.now()
+    try {
+      clock.mockReturnValue(now)
+      await cache.set('item', 'old', { ttl: 1_000, staleIfError: 60_000 })
+      clock.mockReturnValue(now + 1_001)
+
+      await expect(cache.get('item', fetcher, { evictOnError })).resolves.toBe('old')
+      expect(evictOnError).not.toHaveBeenCalled()
+      expect(fetcher).not.toHaveBeenCalled()
+    } finally {
+      clock.mockRestore()
+      await cache.disconnect()
+    }
   })
 
   it('serves stale-if-error values without requiring a fetcher', async () => {

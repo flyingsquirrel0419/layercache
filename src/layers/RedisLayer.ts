@@ -2,6 +2,7 @@ import { Readable, type Transform } from 'node:stream'
 import { promisify } from 'node:util'
 import { brotliCompress, createBrotliDecompress, createGunzip, gzip } from 'node:zlib'
 import type Redis from 'ioredis'
+import { type ConditionalCacheDelete, captureConditionalDelete } from '../internal/ConditionalCacheDelete'
 import { unwrapStoredValue } from '../internal/StoredValue'
 import { JsonSerializer } from '../serialization/JsonSerializer'
 import type { CacheLayer, CacheLayerSetManyEntry, CacheSerializer } from '../types'
@@ -9,6 +10,14 @@ import type { CacheLayer, CacheLayerSetManyEntry, CacheSerializer } from '../typ
 type CompressionAlgorithm = 'gzip' | 'brotli'
 
 const BATCH_DELETE_SIZE = 500
+
+const DELETE_IF_UNCHANGED_SCRIPT = `
+local current = redis.call("GET", KEYS[1])
+if not current then return 1 end
+if ARGV[1] ~= "1" or current ~= ARGV[2] then return 0 end
+redis.call("DEL", KEYS[1])
+return 1
+`
 
 const gzipAsync = promisify(gzip)
 const brotliCompressAsync = promisify(brotliCompress)
@@ -202,6 +211,21 @@ export class RedisLayer implements CacheLayer {
   async delete(key: string): Promise<void> {
     this.validateKey(key)
     await this.runCommand(`delete(${this.displayKey(key)})`, () => this.client.del(this.withPrefix(key)))
+  }
+
+  async [captureConditionalDelete](key: string): Promise<ConditionalCacheDelete> {
+    this.validateKey(key)
+    const normalizedKey = this.withPrefix(key)
+    const payload = await this.runCommand(`get(${this.displayKey(key)})`, () => this.client.getBuffer(normalizedKey))
+    return {
+      existed: payload !== null,
+      deleteIfUnchanged: async () => {
+        const result = await this.runCommand(`delete-if-unchanged(${this.displayKey(key)})`, () =>
+          this.client.eval(DELETE_IF_UNCHANGED_SCRIPT, 1, normalizedKey, payload === null ? '0' : '1', payload ?? '')
+        )
+        return result === 1
+      }
+    }
   }
 
   /**

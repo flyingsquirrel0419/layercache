@@ -762,6 +762,7 @@ await cache.get('user:1', fetchFromApi, {
 | `negativeTtl` | `number` | Short TTL for misses |
 | `staleWhileRevalidate` | `number \| LayerTtlMap` | Return stale and refresh in background |
 | `staleIfError` | `number \| LayerTtlMap` | Keep serving stale if refresh fails |
+| `evictOnError` | `(error: unknown) => boolean` | Evict on selected fetcher errors instead of serving stale |
 | `ttlJitter` | `number \| LayerTtlMap` | +/- random jitter on expiry |
 | `slidingTtl` | `boolean` | Reset TTL on every read |
 | `refreshAhead` | `number` | Trigger background refresh when TTL drops below threshold |
@@ -841,6 +842,31 @@ await cache.set('config', config, {
   staleIfError: 300_000           // serve stale for 5min if refresh fails
 })
 ```
+
+### Evict on Selected Fetcher Errors
+
+Use `evictOnError` for definitive origin failures such as deletion. Returning
+`true` rejects with the original fetcher error rather than serving stale, and
+invalidates the key across cache layers and subscribed instances. Returning
+`false` (or throwing from the predicate) leaves the normal stale policy in
+place. Circuit breaker, rate limiter, and coordinator errors do not invoke it.
+
+```ts
+await cache.get('item:123', fetchItem, {
+  staleIfError: 300_000,
+  evictOnError: (error) => error instanceof HttpError && [404, 410].includes(error.status)
+})
+```
+
+A stale-while-revalidate read can still return the old value before the
+background fetch finishes. Once that fetch invalidates the key, later reads
+miss. As with the fetcher itself, a deduplicated fetch uses the policy from
+the operation that runs it. Layers are checked for replacement values before
+deletion. Redis verifies and deletes the original bytes atomically at each key;
+explicitly local layers use the local write queue. An unavailable layer or a
+custom shared backend without conditional deletion prevents full invalidation;
+the caller still gets the original error. There is no transaction spanning
+multiple cache backends.
 
 ### Sliding TTL
 
