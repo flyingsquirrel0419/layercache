@@ -156,6 +156,17 @@ export interface CacheMSetEntry<T> {
   options?: CacheWriteOptions
 }
 
+/** Options for compare-and-set expiration of an exact key. */
+export interface CacheExpireOptions<T> {
+  /** Check each layer's current value. A false result leaves that copy unchanged. */
+  when?: (value: T) => boolean | Promise<boolean>
+  /** Prevent stale reads as well as fresh reads by deleting the matching copy. */
+  hard?: boolean
+}
+
+/** Conditional update for a raw layer entry. A null result skips the update. */
+export type CacheLayerEntryMutation = { kind: 'replace'; value: unknown } | { kind: 'delete' } | null
+
 /** Interface that all cache backend implementations must satisfy. */
 export interface CacheLayer {
   /** Human-readable unique layer name used for metrics and per-layer options. */
@@ -174,6 +185,14 @@ export interface CacheLayer {
    * stale windows, and negative-cache markers consistently.
    */
   getMany?<T>(keys: string[]): Promise<Array<T | null>>
+  /**
+   * Read the current entry, run the transform, and apply it only if the observed
+   * entry is still current. Replacements preserve the backend's existing TTL.
+   */
+  mutateEntryIfUnchanged?(
+    key: string,
+    transform: (stored: unknown) => CacheLayerEntryMutation | Promise<CacheLayerEntryMutation>
+  ): Promise<boolean>
   /** Bulk write entries; implementations may use this as an optimized fast path. */
   setMany?(entries: CacheLayerSetManyEntry[]): Promise<void>
   /** Store a raw value for `ttl` milliseconds, or without expiry when omitted. */

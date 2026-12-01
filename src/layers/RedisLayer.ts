@@ -4,11 +4,22 @@ import { brotliCompress, createBrotliDecompress, createGunzip, gzip } from 'node
 import type Redis from 'ioredis'
 import { unwrapStoredValue } from '../internal/StoredValue'
 import { JsonSerializer } from '../serialization/JsonSerializer'
-import type { CacheLayer, CacheLayerSetManyEntry, CacheSerializer } from '../types'
+import type { CacheLayer, CacheLayerEntryMutation, CacheLayerSetManyEntry, CacheSerializer } from '../types'
 
 type CompressionAlgorithm = 'gzip' | 'brotli'
 
 const BATCH_DELETE_SIZE = 500
+
+// Compare the original binary payload, not a re-serialization of the decoded value.
+const MUTATE_IF_UNCHANGED = `
+local current = redis.call('GET', KEYS[1])
+if current == false or current ~= ARGV[1] then return 0 end
+if ARGV[2] == 'delete' then
+  return redis.call('DEL', KEYS[1])
+end
+redis.call('SET', KEYS[1], ARGV[3], 'KEEPTTL')
+return 1
+`
 
 const gzipAsync = promisify(gzip)
 const brotliCompressAsync = promisify(brotliCompress)
@@ -114,6 +125,36 @@ export class RedisLayer implements CacheLayer {
     }
 
     return this.deserializeOrDelete(key, payload)
+  }
+
+  /** Applies a mutation only if the Redis payload still matches the snapshot. */
+  async mutateEntryIfUnchanged(
+    key: string,
+    transform: (stored: unknown) => CacheLayerEntryMutation | Promise<CacheLayerEntryMutation>
+  ): Promise<boolean> {
+    this.validateKey(key)
+    const redisKey = this.withPrefix(key)
+    const payload = await this.runCommand(`get(${this.displayKey(key)})`, () => this.client.getBuffer(redisKey))
+    if (payload === null) {
+      return false
+    }
+
+    // Reading for comparison must not rewrite a fallback encoding or delete corrupt data.
+    const stored = await this.deserializeOrDelete(key, payload, false)
+    if (stored === null) {
+      return false
+    }
+
+    const mutation = await transform(stored)
+    if (!mutation) {
+      return false
+    }
+    const replacement =
+      mutation.kind === 'replace' ? await this.encodePayload(this.primarySerializer().serialize(mutation.value)) : ''
+    const result = await this.runCommand(`mutateIfUnchanged(${this.displayKey(key)})`, () =>
+      this.client.eval(MUTATE_IF_UNCHANGED, 1, redisKey, payload, mutation.kind, replacement)
+    )
+    return result === 1
   }
 
   /**
@@ -392,19 +433,21 @@ export class RedisLayer implements CacheLayer {
     return key.length > 64 ? `${key.slice(0, 64)}...` : key
   }
 
-  private async deserializeOrDelete<T>(key: string, payload: string | Buffer): Promise<T | null> {
+  private async deserializeOrDelete<T>(key: string, payload: string | Buffer, repair = true): Promise<T | null> {
     let decodedPayload: string | Buffer
     try {
       decodedPayload = await this.decodePayload(payload)
     } catch {
-      await this.deleteCorruptedKey(key)
+      if (repair) {
+        await this.deleteCorruptedKey(key)
+      }
       return null
     }
 
     for (const serializer of this.serializers) {
       try {
         const value = serializer.deserialize<T>(decodedPayload)
-        if (serializer !== this.primarySerializer()) {
+        if (repair && serializer !== this.primarySerializer()) {
           await this.rewriteWithPrimarySerializer(key, value).catch(() => undefined)
         }
         return value
@@ -413,7 +456,9 @@ export class RedisLayer implements CacheLayer {
       }
     }
 
-    await this.deleteCorruptedKey(key)
+    if (repair) {
+      await this.deleteCorruptedKey(key)
+    }
     return null
   }
 

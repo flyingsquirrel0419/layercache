@@ -1,5 +1,5 @@
-import type { CacheLayer, CacheTagIndex } from '../types'
-import { expireStoredEnvelope, remainingStoredTtlMs } from './StoredValue'
+import type { CacheExpireOptions, CacheLayer, CacheTagIndex } from '../types'
+import { expireStoredEnvelope, remainingStoredTtlMs, resolveStoredValue } from './StoredValue'
 
 interface CacheStackInvalidationSupportOptions {
   tagIndex: CacheTagIndex
@@ -101,6 +101,38 @@ export class CacheStackInvalidationSupport {
     )
 
     return foundKeys
+  }
+
+  async expireMatchingKey<T>(layers: CacheLayer[], key: string, options: CacheExpireOptions<T>): Promise<boolean> {
+    let changed = false
+    for (const layer of layers) {
+      if (!layer.mutateEntryIfUnchanged || this.options.shouldSkipLayer(layer)) {
+        continue
+      }
+
+      const expired = await layer.mutateEntryIfUnchanged(key, async (stored) => {
+        const resolved = resolveStoredValue<T>(stored)
+        if (resolved.state === 'expired' || (!options.hard && resolved.state !== 'fresh')) {
+          return null
+        }
+        if (options.when && (resolved.envelope?.kind === 'empty' || !(await options.when(resolved.value as T)))) {
+          return null
+        }
+        if (options.hard) {
+          return { kind: 'delete' }
+        }
+        const replacement = expireStoredEnvelope(stored)
+        if (replacement === stored) {
+          return null
+        }
+        if (resolveStoredValue(replacement).state === 'expired') {
+          return { kind: 'delete' }
+        }
+        return { kind: 'replace', value: replacement }
+      })
+      changed ||= expired
+    }
+    return changed
   }
 
   assertWithinInvalidationKeyLimit(size: number, maxKeys: number | false): void {

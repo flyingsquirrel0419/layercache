@@ -265,6 +265,30 @@ Marks one exact key as no longer fresh while keeping the cached value available 
 await cache.expireByKey('user:123') // expires only user:123
 ```
 
+#### `cache.expireByKey<T>(key, { when, hard }): Promise<boolean>`
+
+Checks the current value in each supported layer, then expires that copy only if
+it still matches what was checked. Returns `true` if at least one copy changed.
+Use `hard: true` to delete a matching copy instead of retaining its stale windows.
+
+```ts
+await cache.expireByKey<{ items: { id: string }[] }>('list:home', {
+  when: (value) => value.items.some((item) => item.id === changedId),
+  hard: true
+})
+```
+
+Keep `when` side-effect-free: it can be called once per supported layer, and
+won't be called for negative-cache markers. A soft expiry doesn't extend the
+existing stale or storage deadlines. The operation is atomic per layer, not
+across the stack. Memory and Redis (6+) support this operation; other layers are
+skipped unless they implement `mutateEntryIfUnchanged`. Redis matches the exact
+stored bytes, so a replacement with identical bytes is treated as equal.
+
+This overload doesn't publish unconditional invalidation messages: another
+process's local copies may differ and cannot safely be expired by key alone.
+Use the existing unconditional APIs when every copy must be invalidated.
+
 #### `cache.expireByKeys(keys): Promise<void>`
 
 Expires only the exact keys provided without deleting their stored values.
