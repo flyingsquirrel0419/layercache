@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { Cluster } from 'ioredis'
+import { Cluster, Redis } from 'ioredis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   CacheStack,
@@ -17,7 +17,7 @@ if (!endpoints?.length) {
   throw new Error('Set REDIS_CLUSTER_NODES to startup addresses for a disposable Redis Cluster.')
 }
 
-const clients: Cluster[] = []
+const clients: Array<Cluster | Redis> = []
 const cleanups: Array<() => Promise<unknown>> = []
 
 function connect(): Cluster {
@@ -229,8 +229,6 @@ describe('Redis Cluster cache storage', () => {
       const { cluster, layer, prefix } = makeLayer()
       const key = 'move:1'
       await layer.set(key, 'before')
-      const address = (node: { options: { host?: string; port?: number } }) =>
-        `${node.options.host}:${node.options.port}`
       const primaries = cluster.nodes('master')
       let owner: (typeof primaries)[number] | undefined
       for (const primary of primaries) {
@@ -243,8 +241,9 @@ describe('Redis Cluster cache storage', () => {
       if (!owner) throw new Error('Expected the test key to reside on a primary.')
       const primaryBeforeFailover = owner
       const ownerId = await primaryBeforeFailover.cluster('MYID')
-      let promoted: ReturnType<Cluster['nodes']>[number] | undefined
-      await vi.waitFor(
+      // The data client can have a slot map from before replicas joined the
+      // new fixture. Use the primary's view to choose the test control client.
+      const replicaAddress = await vi.waitFor(
         async () => {
           const topology = await primaryBeforeFailover.cluster('NODES')
           if (typeof topology !== 'string') throw new Error('Expected CLUSTER NODES text.')
@@ -252,14 +251,22 @@ describe('Redis Cluster cache storage', () => {
             .split('\n')
             .map((line) => line.split(' '))
             .find((fields) => fields[3] === ownerId)
-          const replicaAddress = row?.[1]?.split('@')[0]
-          promoted = cluster.nodes('slave').find((node) => address(node) === replicaAddress)
-          expect(promoted).toBeDefined()
+          const address = row?.[1]?.split('@')[0]
+          if (!address?.startsWith('127.0.0.1:')) throw new Error('Expected a loopback fixture replica.')
+          return address
         },
         { timeout: 6_000 }
       )
-      if (!promoted) throw new Error('Expected a replica to promote.')
-      const replica = promoted
+      const replica = new Redis(`redis://${replicaAddress}`, { connectTimeout: 2_000, maxRetriesPerRequest: 1 })
+      clients.push(replica)
+      await vi.waitFor(
+        async () => {
+          const identity = await replica.role()
+          expect(identity[0]).toBe('slave')
+          expect(identity[3]).toBe('connected')
+        },
+        { timeout: 8_000 }
+      )
       await replica.cluster('FAILOVER')
       await vi.waitFor(
         async () => {
@@ -275,6 +282,6 @@ describe('Redis Cluster cache storage', () => {
       const fresh = new RedisLayer({ client: connect(), prefix, commandTimeoutMs: 5_000 })
       await expect(fresh.keys()).resolves.toEqual([key])
     },
-    20_000
+    30_000
   )
 })
