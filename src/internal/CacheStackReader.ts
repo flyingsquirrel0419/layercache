@@ -681,6 +681,12 @@ export class CacheStackReader {
       return fetched === null && !this.shouldCacheNullValues(options) ? undefined : fetched
     }
 
+    const writeFence: CacheWriteFence = {
+      clearEpoch: expectedClearEpoch,
+      keyEpoch: expectedKeyEpoch,
+      canStart: lease ? () => lease.isActive() && !signal.aborted : undefined
+    }
+
     if (fetched === undefined || (fetched === null && !this.shouldCacheNullValues(options))) {
       if (!this.shouldNegativeCache(options)) {
         return undefined
@@ -697,10 +703,7 @@ export class CacheStackReader {
         return undefined
       }
 
-      await this.options.storeEntry(key, 'empty', null, options, {
-        clearEpoch: expectedClearEpoch,
-        keyEpoch: expectedKeyEpoch
-      })
+      await this.options.storeEntry(key, 'empty', null, options, writeFence)
       return undefined
     }
 
@@ -732,10 +735,7 @@ export class CacheStackReader {
 
     if (signal.aborted || lease?.isActive() === false) return fetched
 
-    await this.options.storeEntry(key, 'value', fetched, options, {
-      clearEpoch: expectedClearEpoch,
-      keyEpoch: expectedKeyEpoch
-    })
+    await this.options.storeEntry(key, 'value', fetched, options, writeFence)
     return fetched
   }
 

@@ -1121,6 +1121,9 @@ on the initial acquire and after the waiter's retry. Normal waiters only poll.
 The extra read pass avoids a duplicate fetch if the previous owner just
 populated the key. Configure renewal below the initial lease; the default
 renews halfway through a normal lease (minimum interval: 100 ms).
+A fetch that loses its lease while waiting to write skips the cache write.
+Lease-protected fetch results write through to remote layers instead of going
+into the write-behind queue. A backend write already in flight cannot be recalled.
 
 ### Cross-Server L1 Invalidation
 

@@ -20,14 +20,14 @@ const COOLDOWN = 'cooldown'
 const BEGIN_ATTEMPT_SCRIPT = `
 local state = redis.call("get", KEYS[1])
 if state == ARGV[1] then
-  return redis.call("pttl", KEYS[1])
+  return {"cooldown", redis.call("pttl", KEYS[1])}
 end
 if state then
   redis.call("pexpire", KEYS[1], ARGV[3])
-  return state
+  return {"attempt", state}
 end
 redis.call("set", KEYS[1], ARGV[2], "PX", ARGV[3])
-return ARGV[2]
+return {"attempt", ARGV[2]}
 `
 
 const RECORD_FAILURE_SCRIPT = `
@@ -72,7 +72,17 @@ export class RedisFailureBackoffStore implements CacheFailureBackoffStore {
     const state = await this.run(() =>
       this.client.eval(BEGIN_ATTEMPT_SCRIPT, 1, this.redisKey(key), COOLDOWN, randomUUID(), this.attemptTtlMs)
     )
-    return typeof state === 'string' ? { token: state } : { retryAfterMs: Math.max(1, Number(state)) }
+    // ioredis can return Redis integers as strings (stringNumbers: true),
+    // so the reply tag, not the payload's JS type, identifies a cooldown.
+    if (Array.isArray(state) && state.length === 2) {
+      const [kind, payload] = state
+      if (kind === 'attempt' && typeof payload === 'string' && payload.length > 0) return { token: payload }
+      if (kind === 'cooldown' && (typeof payload === 'number' || typeof payload === 'string')) {
+        const remainingMs = Number(payload)
+        if (Number.isSafeInteger(remainingMs)) return { retryAfterMs: Math.max(1, remainingMs) }
+      }
+    }
+    throw new Error('Unexpected Redis failure-backoff attempt reply.')
   }
 
   async recordFailure(key: string, token: string, durationMs: number): Promise<void> {

@@ -8,7 +8,7 @@ import {
   RedisSingleFlightCoordinator
 } from '../../src/index'
 import type { CacheStackOptions } from '../../src/types'
-import { createTestRedis } from '../helpers/test-redis'
+import { createTestRedis, realRedisTest } from '../helpers/test-redis'
 
 const redisKey = (prefix: string, key: string): string => `${prefix}:backoff:${encodeURIComponent(key)}`
 const originFailure = (): Promise<string> => Promise.reject(new Error('origin unavailable'))
@@ -207,6 +207,25 @@ describe('shared per-key failure backoff', () => {
     await expect(cache.get('key', origin)).rejects.toBeInstanceOf(CacheFailureBackoffError)
     expect(origin).toHaveBeenCalledOnce()
   })
+
+  realRedisTest.it.each([false, true])(
+    'reports active Redis cooldowns with stringNumbers=%s',
+    async (stringNumbers) => {
+      const client = createTestRedis({ stringNumbers })
+      const store = new RedisFailureBackoffStore({ client, prefix: `reply-format:${stringNumbers}:backoff` })
+      const first = await store.beginAttempt('key')
+      expect(first).toHaveProperty('token')
+      if (!('token' in first)) throw new Error('Expected first attempt token')
+      await expect(store.beginAttempt('key')).resolves.toEqual(first)
+      await store.recordFailure('key', first.token, 30_000)
+
+      const blocked = await store.beginAttempt('key')
+      expect(blocked).not.toHaveProperty('token')
+      if (!('retryAfterMs' in blocked)) throw new Error('Expected active cooldown')
+      expect(blocked.retryAfterMs).toBeGreaterThan(0)
+      expect(blocked.retryAfterMs).toBeLessThanOrEqual(30_000)
+    }
+  )
 
   it('rejects invalid Redis duration and never treats the cooldown marker as a generation token', async () => {
     const client = createTestRedis()

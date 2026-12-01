@@ -86,7 +86,7 @@ Prevent multiple servers from fetching the same key simultaneously using distrib
 ### How It Works
 
 1. First server to request a key acquires a Redis lock (SET NX PX)
-2. The lock winner checks for a fresh entry. It calls the origin and writes only on a miss.
+2. The lock winner checks for a fresh entry. It calls the origin and writes only on a miss. Lease-protected writes use write-through instead of entering the write-behind queue. If ownership is lost before a queued write starts, that write is skipped.
 3. Other servers wait and poll for the value; a waiter that later wins the lock also rechecks.
 4. Lock is released automatically via Lua script
 5. Waiters read the cached value and return
