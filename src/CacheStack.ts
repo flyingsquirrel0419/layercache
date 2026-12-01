@@ -289,6 +289,7 @@ export class CacheStack extends EventEmitter {
       emitError: (operation, context) => this.emitError(operation, context),
       formatError: (error) => this.formatError(error),
       storeEntry: (key, kind, value, options, fence) => this.storeEntry(key, kind, value, options, fence),
+      evictEntry: (key, layers) => this.deletePreparedKey(key, layers),
       recordCircuitFailure: (key, breakerKey, options, error) =>
         this.recordCircuitFailure(key, breakerKey, options, error),
       resolveLayerMs: (layerName, override, globalDefault, fallback) =>
@@ -329,7 +330,7 @@ export class CacheStack extends EventEmitter {
   async get<T>(key: string, fetcher?: CacheFetcher<T>, options?: CacheGetOptions): Promise<T | undefined> {
     return this.observeOperation('layercache.get', { 'layercache.key': String(key ?? '') }, async () => {
       const normalizedKey = this.qualifyKey(validateCacheKey(key))
-      this.validateWriteOptions(options)
+      this.validateGetOptions(options)
       await this.awaitStartup('get')
       return this.reader.getPrepared(normalizedKey, fetcher, options)
     })
@@ -506,13 +507,7 @@ export class CacheStack extends EventEmitter {
     await this.observeOperation('layercache.delete', { 'layercache.key': String(key ?? '') }, async () => {
       const normalizedKey = this.qualifyKey(validateCacheKey(key))
       await this.awaitStartup('delete')
-      await this.deleteKeys([normalizedKey])
-      await this.publishInvalidation({
-        scope: 'key',
-        keys: [normalizedKey],
-        sourceId: this.instanceId,
-        operation: 'delete'
-      })
+      await this.deletePreparedKey(normalizedKey)
     })
   }
 
@@ -619,7 +614,7 @@ export class CacheStack extends EventEmitter {
         ...entry,
         key: this.qualifyKey(validateCacheKey(entry.key))
       }))
-      normalizedEntries.forEach((entry) => this.validateWriteOptions(entry.options))
+      normalizedEntries.forEach((entry) => this.validateGetOptions(entry.options))
       const canFastPath = normalizedEntries.every((entry) => entry.fetch === undefined && entry.options === undefined)
       if (!canFastPath) {
         await this.awaitStartup('mget')
@@ -629,24 +624,31 @@ export class CacheStack extends EventEmitter {
             promise: Promise<T | undefined>
             fetch?: CacheFetcher<T>
             optionsSignature: string
+            evictOnError?: CacheGetOptions['evictOnError']
           }
         >()
 
         return Promise.all(
           normalizedEntries.map((entry) => {
-            const optionsSignature = serializeOptions(entry.options)
+            const { evictOnError, ...otherOptions } = entry.options ?? {}
+            const optionsSignature = serializeOptions(entry.options && otherOptions)
             const existing = pendingReads.get(entry.key)
             if (!existing) {
               const promise = this.reader.getPrepared(entry.key, entry.fetch, entry.options)
               pendingReads.set(entry.key, {
                 promise,
                 fetch: entry.fetch,
-                optionsSignature
+                optionsSignature,
+                evictOnError
               })
               return promise
             }
 
-            if (existing.fetch !== entry.fetch || existing.optionsSignature !== optionsSignature) {
+            if (
+              existing.fetch !== entry.fetch ||
+              existing.optionsSignature !== optionsSignature ||
+              existing.evictOnError !== evictOnError
+            ) {
               const displayKey = entry.key.length > 64 ? `${entry.key.slice(0, 64)}...` : entry.key
               throw new Error(`mget received conflicting entries for key "${displayKey}".`)
             }
@@ -1326,13 +1328,23 @@ export class CacheStack extends EventEmitter {
     return prototype === Object.prototype || prototype === null
   }
 
-  private async deleteKeys(keys: string[]): Promise<void> {
+  private async deletePreparedKey(key: string, layers = this.layers): Promise<void> {
+    await this.deleteKeys([key], layers)
+    await this.publishInvalidation({
+      scope: 'key',
+      keys: [key],
+      sourceId: this.instanceId,
+      operation: 'delete'
+    })
+  }
+
+  private async deleteKeys(keys: string[], layers = this.layers): Promise<void> {
     if (keys.length === 0) {
       return
     }
 
     this.maintenance.bumpKeyEpochs(keys)
-    await this.invalidation.deleteKeysFromLayers(this.layers, keys)
+    await this.invalidation.deleteKeysFromLayers(layers, keys)
 
     for (const key of keys) {
       await this.tagIndex.remove(key)
@@ -1656,6 +1668,13 @@ export class CacheStack extends EventEmitter {
     )
     if (this.options.generation !== undefined) {
       validateNonNegativeNumber('generation', this.options.generation)
+    }
+  }
+
+  private validateGetOptions(options: CacheGetOptions | undefined): void {
+    this.validateWriteOptions(options)
+    if (options?.evictOnError !== undefined && typeof options.evictOnError !== 'function') {
+      throw new Error('options.evictOnError must be a function.')
     }
   }
 

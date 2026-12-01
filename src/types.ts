@@ -119,7 +119,14 @@ export interface CacheWriteOptions extends CacheEntryWriteOptions {
 }
 
 /** Options accepted by read-through `get()` operations. */
-export interface CacheGetOptions extends CacheWriteOptions {}
+export interface CacheGetOptions extends CacheWriteOptions {
+  /**
+   * Return true for fetcher errors that make a cached value unusable (for
+   * example, a 404). Evicts the entry and rejects instead of serving stale.
+   * Also applies to background refreshes.
+   */
+  evictOnError?: (error: unknown) => boolean
+}
 
 /** Metadata passed to a read-through fetcher. */
 export interface CacheFetcherContext<T = unknown> {
