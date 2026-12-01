@@ -106,6 +106,47 @@ describe('RedisSingleFlightCoordinator', () => {
     await Promise.all([defaults.disconnect(), mismatched.disconnect()])
   })
 
+  it.each(['late value', undefined])(
+    'does not cache %s when Redis no longer recognizes the lease owner',
+    async (value) => {
+      vi.useFakeTimers({ toFake: ['performance', 'setInterval', 'clearInterval'] })
+      const evaluate = vi.fn().mockResolvedValueOnce('OK').mockResolvedValueOnce(0).mockResolvedValueOnce(0)
+      const coordinator = new RedisSingleFlightCoordinator({ client: { eval: evaluate } as unknown as Redis })
+      const cache = new CacheStack([new MemoryLayer()], {
+        singleFlightCoordinator: coordinator,
+        singleFlightLeaseMs: 300,
+        singleFlightRenewIntervalMs: 50,
+        negativeTtl: 60_000
+      })
+      let finishWorker!: (result: string | undefined) => void
+      let signalWorkerStarted!: () => void
+      const workerStarted = new Promise<void>((resolve) => {
+        signalWorkerStarted = resolve
+      })
+      const pendingWorker = new Promise<string | undefined>((resolve) => {
+        finishWorker = resolve
+      })
+      const outstanding = cache.get('late', () => {
+        signalWorkerStarted()
+        return pendingWorker
+      })
+
+      try {
+        await workerStarted
+        await vi.advanceTimersByTimeAsync(150)
+        expect(evaluate).toHaveBeenCalledTimes(2)
+        finishWorker(value)
+        await expect(outstanding).resolves.toBe(value)
+        await expect(cache.getEntry('late')).resolves.toBeNull()
+      } finally {
+        finishWorker(value)
+        await outstanding.catch(() => undefined)
+        await cache.disconnect()
+        vi.useRealTimers()
+      }
+    }
+  )
+
   realRedisTest.it('lets a waiting stack recover after the hold cap and discards a late owner write', async () => {
     const firstClient = createTestRedis()
     const nextClient = createTestRedis()
