@@ -1,3 +1,4 @@
+import { DEFAULT_SINGLE_FLIGHT_LEASE_MS, DEFAULT_SINGLE_FLIGHT_TIMEOUT_MS } from '../singleflight/timing'
 import type { StampedeGuard } from '../stampede/StampedeGuard'
 import type {
   CacheCircuitBreakerOptions,
@@ -9,6 +10,7 @@ import type {
   CacheRateLimitOptions,
   CacheSingleFlightCoordinator,
   CacheSingleFlightExecutionOptions,
+  CacheSingleFlightLease,
   CacheStackEvents,
   CacheTagIndex,
   CacheWriteOptions,
@@ -24,8 +26,6 @@ import type { MetricsCollector } from './MetricsCollector'
 import { isStoredValueEnvelope, remainingStoredTtlMs, resolveStoredValue } from './StoredValue'
 import type { TtlResolver } from './TtlResolver'
 
-const DEFAULT_SINGLE_FLIGHT_LEASE_MS = 30_000
-const DEFAULT_SINGLE_FLIGHT_TIMEOUT_MS = 5_000
 const DEFAULT_SINGLE_FLIGHT_POLL_MS = 50
 const DEFAULT_BACKGROUND_REFRESH_TIMEOUT_MS = 30_000
 const SINGLE_FLIGHT_BACKOFF_FACTOR = 2
@@ -97,6 +97,7 @@ interface CacheStackReaderOptions {
   stampedePrevention?: boolean
   singleFlightCoordinator?: CacheSingleFlightCoordinator
   singleFlightLeaseMs?: number
+  singleFlightMaxHoldMs?: number
   singleFlightTimeoutMs?: number
   singleFlightPollMs?: number
   singleFlightRenewIntervalMs?: number
@@ -364,7 +365,7 @@ export class CacheStackReader {
   ): Promise<T | undefined> {
     const clearEpoch = expectedClearEpoch ?? this.options.maintenance.currentClearEpoch()
     const keyEpoch = expectedKeyEpoch ?? this.options.maintenance.currentKeyEpoch(key)
-    const fetchTask = async (): Promise<T | undefined> => {
+    const fetchTask = async (lease?: CacheSingleFlightLease): Promise<T | undefined> => {
       const shouldRecheckFreshLayers = !(initialMissConfirmed && this.options.singleFlightCoordinator)
       if (shouldRecheckFreshLayers) {
         const secondHit = await this.readFromLayers<T>(key, options, 'fresh-only')
@@ -374,7 +375,7 @@ export class CacheStackReader {
         }
       }
 
-      return this.fetchAndPopulate(key, fetcher, options, clearEpoch, keyEpoch, fetcherContext)
+      return this.fetchAndPopulate(key, fetcher, options, clearEpoch, keyEpoch, fetcherContext, lease)
     }
 
     const singleFlightTask = async (): Promise<T | undefined> => {
@@ -459,7 +460,8 @@ export class CacheStackReader {
     return this.options.singleFlightCoordinator.execute(
       key,
       this.resolveSingleFlightOptions(),
-      () => this.fetchAndPopulate(key, fetcher, options, expectedClearEpoch, expectedKeyEpoch, fetcherContext),
+      (lease) =>
+        this.fetchAndPopulate(key, fetcher, options, expectedClearEpoch, expectedKeyEpoch, fetcherContext, lease),
       () =>
         this.waitForFreshValue(
           key,
@@ -489,7 +491,8 @@ export class CacheStackReader {
       key,
       currentValue: undefined,
       state: 'miss'
-    }
+    },
+    lease?: CacheSingleFlightLease
   ): Promise<T | undefined> {
     const circuitBreakerOptions = options?.circuitBreaker ?? this.options.circuitBreaker
     const breakerKey = this.resolveCircuitBreakerKey(key, circuitBreakerOptions)
@@ -529,6 +532,8 @@ export class CacheStackReader {
         return undefined
       }
 
+      if (lease && !lease.isActive()) return undefined
+
       await this.options.storeEntry(key, 'empty', null, options, {
         clearEpoch: expectedClearEpoch ?? this.options.maintenance.currentClearEpoch(),
         keyEpoch: expectedKeyEpoch ?? this.options.maintenance.currentKeyEpoch(key)
@@ -561,6 +566,8 @@ export class CacheStackReader {
       })
       return fetched
     }
+
+    if (lease && !lease.isActive()) return fetched
 
     await this.options.storeEntry(key, 'value', fetched, options, {
       clearEpoch: expectedClearEpoch ?? this.options.maintenance.currentClearEpoch(),
@@ -729,6 +736,7 @@ export class CacheStackReader {
   private resolveSingleFlightOptions(): CacheSingleFlightExecutionOptions {
     return {
       leaseMs: this.options.singleFlightLeaseMs ?? DEFAULT_SINGLE_FLIGHT_LEASE_MS,
+      maxHoldMs: this.options.singleFlightMaxHoldMs,
       waitTimeoutMs: this.options.singleFlightTimeoutMs ?? DEFAULT_SINGLE_FLIGHT_TIMEOUT_MS,
       pollIntervalMs: this.options.singleFlightPollMs ?? DEFAULT_SINGLE_FLIGHT_POLL_MS,
       renewIntervalMs: this.options.singleFlightRenewIntervalMs

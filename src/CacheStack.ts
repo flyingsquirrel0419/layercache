@@ -46,6 +46,11 @@ import { isStoredValueEnvelope, resolveStoredValue } from './internal/StoredValu
 import { TtlResolver } from './internal/TtlResolver'
 import { TagIndex } from './invalidation/TagIndex'
 import { JsonSerializer } from './serialization/JsonSerializer'
+import {
+  DEFAULT_SINGLE_FLIGHT_LEASE_MS,
+  DEFAULT_SINGLE_FLIGHT_MAX_HOLD_MS,
+  DEFAULT_SINGLE_FLIGHT_TIMEOUT_MS
+} from './singleflight/timing'
 import { StampedeGuard } from './stampede/StampedeGuard'
 import {
   type CacheAdaptiveTtlOptions,
@@ -204,6 +209,16 @@ export class CacheStack extends EventEmitter {
     const debugEnv = process.env.DEBUG?.split(',').includes('layercache:debug') ?? false
     this.logger =
       typeof options.logger === 'object' ? options.logger : new DebugLogger(Boolean(options.logger) || debugEnv)
+    if (options.singleFlightCoordinator) {
+      const leaseMs = Math.min(
+        options.singleFlightLeaseMs ?? DEFAULT_SINGLE_FLIGHT_LEASE_MS,
+        options.singleFlightMaxHoldMs ?? DEFAULT_SINGLE_FLIGHT_MAX_HOLD_MS
+      )
+      const waitTimeoutMs = options.singleFlightTimeoutMs ?? DEFAULT_SINGLE_FLIGHT_TIMEOUT_MS
+      if (waitTimeoutMs <= leaseMs) {
+        this.logger.warn?.('single-flight-wait-timeout-not-longer-than-lease', { waitTimeoutMs, leaseMs })
+      }
+    }
     this.tagIndex = options.tagIndex ?? new TagIndex()
     this.keyDiscovery = new CacheKeyDiscovery({
       layers: this.layers,
@@ -306,6 +321,7 @@ export class CacheStack extends EventEmitter {
       stampedePrevention: options.stampedePrevention,
       singleFlightCoordinator: options.singleFlightCoordinator,
       singleFlightLeaseMs: options.singleFlightLeaseMs,
+      singleFlightMaxHoldMs: options.singleFlightMaxHoldMs,
       singleFlightTimeoutMs: options.singleFlightTimeoutMs,
       singleFlightPollMs: options.singleFlightPollMs,
       singleFlightRenewIntervalMs: options.singleFlightRenewIntervalMs,
@@ -1626,6 +1642,10 @@ export class CacheStack extends EventEmitter {
     validateLayerNumberOption('ttlJitter', this.options.ttlJitter)
     validateLayerNumberOption('refreshAhead', this.options.refreshAhead)
     validatePositiveNumber('singleFlightLeaseMs', this.options.singleFlightLeaseMs)
+    const maxHoldMs = this.options.singleFlightMaxHoldMs
+    if (maxHoldMs !== undefined && (!Number.isSafeInteger(maxHoldMs) || maxHoldMs <= 0)) {
+      throw new Error('singleFlightMaxHoldMs must be a positive integer.')
+    }
     validatePositiveNumber('singleFlightTimeoutMs', this.options.singleFlightTimeoutMs)
     validatePositiveNumber('singleFlightPollMs', this.options.singleFlightPollMs)
     validatePositiveNumber('singleFlightRenewIntervalMs', this.options.singleFlightRenewIntervalMs)

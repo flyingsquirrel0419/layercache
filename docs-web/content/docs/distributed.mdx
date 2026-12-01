@@ -49,7 +49,7 @@ const cache = new CacheStack([
   new RedisLayer({ client: redis, ttl: 300_000 })
 ], {
   singleFlightCoordinator: coordinator,
-  singleFlightLeaseMs: 30000,        // Lock duration
+  singleFlightLeaseMs: 3000,        // Lock duration
   singleFlightTimeoutMs: 5000,       // Max wait time
   singleFlightPollMs: 50             // Polling interval
 })
@@ -60,22 +60,26 @@ const cache = new CacheStack([
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `singleFlightCoordinator` | `RedisSingleFlightCoordinator` | - | Coordinator instance |
-| `singleFlightLeaseMs` | `number` | `30000` | Lock duration in milliseconds |
+| `singleFlightLeaseMs` | `number` | `3000` | Lock lease in milliseconds between renewals |
+| `singleFlightMaxHoldMs` | `number` | `60000` | Maximum total Redis lock hold in milliseconds |
 | `singleFlightTimeoutMs` | `number` | `5000` | Max wait time for lock |
 | `singleFlightPollMs` | `number` | `50` | Polling interval in milliseconds |
 | `singleFlightRenewIntervalMs` | `number` | `leaseMs / 2` | Lease renewal interval |
 
 ### Lease Renewal
 
-The lock holder automatically renews the lease to prevent expiration during long fetches:
+The holder renews the lease during a slow fetch, but Redis caps its expiration at the original acquisition time plus `singleFlightMaxHoldMs`. This cap frees the lock even if the fetcher never settles. It does not cancel the fetcher. If a fetch completes after its confirmed lease expires, the initiating caller still receives its result, but the stack does not start a cache write for it.
 
 ```tsx
 const cache = new CacheStack([/* ... */], {
   singleFlightCoordinator: coordinator,
-  singleFlightLeaseMs: 60000,
-  singleFlightRenewIntervalMs: 10000  // Renew every 10 seconds
+  singleFlightLeaseMs: 3_000,
+  singleFlightTimeoutMs: 5_000,
+  singleFlightMaxHoldMs: 60_000
 })
 ```
+
+The lease check is not an atomic fence for writes already dispatched or queued in write-behind mode. The Redis client needs permission to run `EVAL` and the scripts' `TIME`, `SET`, `GET`, `PEXPIRE`, and `DEL` commands.
 
 ### Custom Prefix
 
@@ -355,7 +359,7 @@ const cache = new CacheStack([
 ], {
   // Distributed single-flight
   singleFlightCoordinator: coordinator,
-  singleFlightLeaseMs: 30000,
+  singleFlightLeaseMs: 3000,
   singleFlightTimeoutMs: 5000,
   singleFlightPollMs: 50,
 
@@ -421,9 +425,9 @@ For high-traffic deployments:
 
 ```tsx
 const cache = new CacheStack([/* ... */], {
-  // Single-flight: longer leases for slow fetchers
-  singleFlightLeaseMs: 60000,
-  singleFlightRenewIntervalMs: 10000,
+  // Single-flight: keep the crash-recovery lease short, even for slow fetchers
+  singleFlightLeaseMs: 3000,
+  singleFlightMaxHoldMs: 60000,
   singleFlightPollMs: 100,
 
   // Tag index: more shards for scale
@@ -466,15 +470,7 @@ console.log(`Tracking ${keys.length} tags`)
 
 ### Lock Timeouts
 
-If servers timeout waiting for locks:
-
-```tsx
-// Increase lease duration
-singleFlightLeaseMs: 60000
-
-// Increase wait timeout
-singleFlightTimeoutMs: 10000
-```
+If waiters time out after a worker crashes, keep `singleFlightTimeoutMs` longer than the initial lease so their final acquisition attempt can outlive it. A live but hung worker may still hold the lock until `singleFlightMaxHoldMs`; tune the hold and wait budgets independently for the workload.
 
 ### Stale L1 Data
 

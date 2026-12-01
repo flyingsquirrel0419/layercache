@@ -694,7 +694,7 @@ const coordinator = new RedisSingleFlightCoordinator({ client: redis })
 
 const cache = new CacheStack([/* ... */], {
   singleFlightCoordinator: coordinator,
-  singleFlightLeaseMs: 30000
+  singleFlightLeaseMs: 3000
 })
 
 const value = await cache.get(key, fetcher)

@@ -674,7 +674,8 @@ class MyCustomLayer implements CacheLayer {
 | `fetcherRateLimit` | `RateLimitOptions` | - | Global rate limiting |
 | `backgroundRefreshTimeoutMs` | `number` | `30000` | Max time for stale refresh attempts |
 | `singleFlightCoordinator` | `RedisSingleFlightCoordinator` | - | Distributed deduplication |
-| `singleFlightLeaseMs` | `number` | `30000` | Distributed lock duration |
+| `singleFlightLeaseMs` | `number` | `3000` | Distributed lock lease between renewals |
+| `singleFlightMaxHoldMs` | `number` | `60000` | Maximum Redis lock hold, including renewals |
 | `singleFlightTimeoutMs` | `number` | `5000` | Wait timeout for distributed lock |
 | `singleFlightPollMs` | `number` | `50` | Polling interval |
 | `singleFlightRenewIntervalMs` | `number` | - | Lease renewal cadence |
@@ -972,7 +973,8 @@ const coordinator = new RedisSingleFlightCoordinator({ client: redis })
 
 new CacheStack([...], {
   singleFlightCoordinator: coordinator,
-  singleFlightLeaseMs: 30_000,
+  singleFlightLeaseMs: 3_000,
+  singleFlightMaxHoldMs: 60_000,
   singleFlightRenewIntervalMs: 10_000,
 })
 ```

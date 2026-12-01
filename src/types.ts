@@ -353,8 +353,16 @@ export interface CacheSingleFlightExecutionOptions {
   waitTimeoutMs: number
   /** Poll interval in milliseconds for waiters. */
   pollIntervalMs: number
+  /** Maximum Redis lock hold in milliseconds, including renewals. Defaults to 60 seconds. */
+  maxHoldMs?: number
   /** Optional interval in milliseconds for renewing a worker lock lease. */
   renewIntervalMs?: number
+}
+
+/** Optional ownership information supplied to the winning worker. */
+export interface CacheSingleFlightLease {
+  /** Whether the worker is still within its last confirmed lease. */
+  isActive(): boolean
 }
 
 /** Coordinator that deduplicates fetchers across processes. */
@@ -363,7 +371,7 @@ export interface CacheSingleFlightCoordinator {
   execute<T>(
     key: string,
     options: CacheSingleFlightExecutionOptions,
-    worker: () => Promise<T>,
+    worker: (lease?: CacheSingleFlightLease) => Promise<T>,
     waiter: () => Promise<T>
   ): Promise<T>
 }
@@ -430,6 +438,8 @@ export interface CacheStackOptions {
   singleFlightCoordinator?: CacheSingleFlightCoordinator
   /** Distributed single-flight lock lease in milliseconds. */
   singleFlightLeaseMs?: number
+  /** Absolute maximum Redis single-flight hold including renewals. Defaults to 60 seconds. */
+  singleFlightMaxHoldMs?: number
   /** Maximum milliseconds waiters poll for distributed single-flight completion. */
   singleFlightTimeoutMs?: number
   /** Poll interval in milliseconds for distributed single-flight waiters. */

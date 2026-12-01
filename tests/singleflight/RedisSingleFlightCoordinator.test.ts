@@ -1,5 +1,8 @@
 import type Redis from 'ioredis'
 import { describe, expect, it, vi } from 'vitest'
+import { CacheStack } from '../../src/CacheStack'
+import { MemoryLayer } from '../../src/layers/MemoryLayer'
+import { RedisLayer } from '../../src/layers/RedisLayer'
 import { RedisSingleFlightCoordinator } from '../../src/singleflight/RedisSingleFlightCoordinator'
 import { createTestRedis, realRedisTest } from '../helpers/test-redis'
 
@@ -22,11 +25,10 @@ describe('RedisSingleFlightCoordinator', () => {
 
   it('times out slow lock acquisition when commandTimeoutMs is configured', async () => {
     const client = {
-      set: vi.fn(async () => {
+      eval: vi.fn(async () => {
         await sleep(40)
         return 'OK'
-      }),
-      eval: vi.fn(async () => 1)
+      })
     } as unknown as Redis
     const coordinator = new RedisSingleFlightCoordinator({
       client,
@@ -41,6 +43,115 @@ describe('RedisSingleFlightCoordinator', () => {
         async () => 'waiter'
       )
     ).rejects.toThrow(/timed out after 10ms/i)
+  })
+
+  it('bounds the initial Redis TTL by the maximum hold even when renewal is disabled', async () => {
+    const client = {
+      eval: vi.fn().mockResolvedValueOnce('OK').mockResolvedValueOnce(1)
+    }
+    const coordinator = new RedisSingleFlightCoordinator({ client: client as unknown as Redis })
+
+    await coordinator.execute(
+      'clamped',
+      { leaseMs: 10_000, maxHoldMs: 250, renewIntervalMs: 0, waitTimeoutMs: 300, pollIntervalMs: 10 },
+      async (lease) => expect(lease?.isActive()).toBe(true),
+      async () => {
+        throw new Error('unexpected waiter')
+      }
+    )
+
+    expect(client.eval.mock.calls[0]?.[4]).toBe('250')
+    expect(client.eval).toHaveBeenCalledTimes(2)
+  })
+
+  it('validates the maximum hold for direct coordinator users', async () => {
+    const client = { eval: vi.fn() }
+    const coordinator = new RedisSingleFlightCoordinator({ client: client as unknown as Redis })
+    await expect(
+      coordinator.execute(
+        'invalid',
+        { leaseMs: 1_000, maxHoldMs: 0, waitTimeoutMs: 100, pollIntervalMs: 10 },
+        async () => 'worker',
+        async () => 'waiter'
+      )
+    ).rejects.toThrow('maxHoldMs must be a positive integer')
+    expect(client.eval).not.toHaveBeenCalled()
+  })
+
+  it('warns when an explicit waiter budget cannot outlive the crash lease', async () => {
+    const client = createTestRedis()
+    const coordinator = new RedisSingleFlightCoordinator({ client })
+    const warn = vi.fn()
+    const defaults = new CacheStack([new MemoryLayer()], {
+      singleFlightCoordinator: coordinator,
+      logger: { warn }
+    })
+    expect(warn).not.toHaveBeenCalled()
+    const mismatched = new CacheStack([new MemoryLayer()], {
+      singleFlightCoordinator: coordinator,
+      singleFlightLeaseMs: 10_000,
+      logger: { warn }
+    })
+    expect(warn).toHaveBeenCalledWith('single-flight-wait-timeout-not-longer-than-lease', {
+      waitTimeoutMs: 5_000,
+      leaseMs: 10_000
+    })
+    expect(
+      () =>
+        new CacheStack([new MemoryLayer()], {
+          singleFlightCoordinator: coordinator,
+          singleFlightMaxHoldMs: 1.5
+        })
+    ).toThrow('singleFlightMaxHoldMs must be a positive integer')
+    await Promise.all([defaults.disconnect(), mismatched.disconnect()])
+  })
+
+  realRedisTest.it('lets a waiting stack recover after the hold cap and discards a late owner write', async () => {
+    const firstClient = createTestRedis()
+    const nextClient = createTestRedis()
+    const settings = {
+      singleFlightLeaseMs: 250,
+      singleFlightRenewIntervalMs: 50,
+      singleFlightMaxHoldMs: 700,
+      singleFlightTimeoutMs: 1_000,
+      singleFlightPollMs: 20
+    }
+    const createStack = (client: Redis) =>
+      new CacheStack([new RedisLayer({ client, ttl: 5_000 })], {
+        ...settings,
+        singleFlightCoordinator: new RedisSingleFlightCoordinator({ client, prefix: 'hold-cap' })
+      })
+    const first = createStack(firstClient)
+    const next = createStack(nextClient)
+    let signalWorkerStarted!: () => void
+    let finishWorker!: (value: string) => void
+    const workerStarted = new Promise<void>((resolve) => {
+      signalWorkerStarted = resolve
+    })
+    const pendingWorker = new Promise<string>((resolve) => {
+      finishWorker = resolve
+    })
+
+    const outstanding = first.get('slow', async () => {
+      signalWorkerStarted()
+      return pendingWorker
+    })
+    try {
+      await workerStarted
+      await sleep(375)
+      // Past the first 250 ms lease, but still within the 700 ms renewal cap.
+      expect(await nextClient.pttl('hold-cap:slow')).toBeGreaterThan(0)
+
+      await expect(next.get('slow', async () => 'replacement')).resolves.toBe('replacement')
+      expect(next.getMetrics().singleFlightWaits).toBeGreaterThan(0)
+      finishWorker('late value')
+      await expect(outstanding).resolves.toBe('late value')
+      await expect(next.get('slow')).resolves.toBe('replacement')
+    } finally {
+      finishWorker('late value')
+      await outstanding.catch(() => undefined)
+      await Promise.all([first.disconnect(), next.disconnect()])
+    }
   })
 
   realRedisTest.it('executes the worker only once for concurrent calls on the same key', async () => {

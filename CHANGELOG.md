@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Bound Redis single-flight lease renewal with `singleFlightMaxHoldMs` (60 seconds by default) and shorten the default lease to 3 seconds so the existing 5-second wait budget can outlive a crashed owner. Fetches that finish after losing their confirmed lease no longer start cache writes.
+
 ## [5.0.0] — 2026-08-28
 
 ### Breaking

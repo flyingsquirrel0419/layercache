@@ -29,6 +29,7 @@ export {
   CacheWriteSaturationError,
   type CacheSingleFlightCoordinator,
   type CacheSingleFlightExecutionOptions,
+  type CacheSingleFlightLease,
   type CacheAdaptiveTtlOptions,
   type CacheCircuitBreakerOptions,
   type CacheContextOptionsContext,

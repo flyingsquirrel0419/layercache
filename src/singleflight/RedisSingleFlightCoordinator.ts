@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type Redis from 'ioredis'
-import type { CacheSingleFlightCoordinator, CacheSingleFlightExecutionOptions } from '../types'
+import type { CacheSingleFlightCoordinator, CacheSingleFlightExecutionOptions, CacheSingleFlightLease } from '../types'
+import { DEFAULT_SINGLE_FLIGHT_MAX_HOLD_MS } from './timing'
 
 interface RedisSingleFlightCoordinatorOptions {
   /** Redis client used for lock acquisition, renewal, and release. */
@@ -11,18 +12,38 @@ interface RedisSingleFlightCoordinatorOptions {
   commandTimeoutMs?: number
 }
 
+const ACQUIRE_SCRIPT = `
+local time = redis.call("time")
+local owner = ARGV[1] .. ":" .. time[1] .. ":" .. time[2]
+return redis.call("set", KEYS[1], owner, "PX", ARGV[2], "NX")
+`
+
 const RELEASE_SCRIPT = `
-if redis.call("get", KEYS[1]) == ARGV[1] then
+local owner = redis.call("get", KEYS[1])
+if owner and string.sub(owner, 1, #ARGV[1] + 1) == ARGV[1] .. ":" then
   return redis.call("del", KEYS[1])
 end
 return 0
 `
 
 const RENEW_SCRIPT = `
-if redis.call("get", KEYS[1]) == ARGV[1] then
-  return redis.call("pexpire", KEYS[1], ARGV[2])
+local owner = redis.call("get", KEYS[1])
+if not owner or string.sub(owner, 1, #ARGV[1] + 1) ~= ARGV[1] .. ":" then
+  return 0
 end
-return 0
+
+-- Derive the remaining budget from Redis's clock, not the client's: a renewal
+-- delayed in transit cannot extend past the original owner's hold deadline.
+local seconds, micros = string.match(owner, ":(%d+):(%d+)$")
+local now = redis.call("time")
+local elapsedMs = (tonumber(now[1]) - tonumber(seconds)) * 1000
+  + math.floor((tonumber(now[2]) - tonumber(micros)) / 1000)
+local ttl = math.min(tonumber(ARGV[2]), tonumber(ARGV[3]) - elapsedMs)
+if ttl <= 0 then
+  return 0
+end
+redis.call("pexpire", KEYS[1], ttl)
+return ttl
 `
 
 export class RedisSingleFlightCoordinator implements CacheSingleFlightCoordinator {
@@ -43,47 +64,71 @@ export class RedisSingleFlightCoordinator implements CacheSingleFlightCoordinato
   async execute<T>(
     key: string,
     options: CacheSingleFlightExecutionOptions,
-    worker: () => Promise<T>,
+    worker: (lease?: CacheSingleFlightLease) => Promise<T>,
     waiter: () => Promise<T>
   ): Promise<T> {
+    const maxHoldMs = options.maxHoldMs ?? DEFAULT_SINGLE_FLIGHT_MAX_HOLD_MS
+    if (!Number.isSafeInteger(maxHoldMs) || maxHoldMs <= 0) {
+      throw new Error('RedisSingleFlightCoordinator maxHoldMs must be a positive integer.')
+    }
+    const leaseMs = Math.min(options.leaseMs, maxHoldMs)
     const lockKey = `${this.prefix}:${encodeURIComponent(key)}`
     const token = randomUUID()
+    const startedAt = performance.now()
     const acquired = await this.runCommand(`acquire("${key}")`, () =>
-      this.client.set(lockKey, token, 'PX', options.leaseMs, 'NX')
+      this.client.eval(ACQUIRE_SCRIPT, 1, lockKey, token, String(leaseMs))
     )
 
-    if (acquired === 'OK') {
-      const renewTimer = this.startLeaseRenewal(lockKey, token, options)
-      try {
-        return await worker()
-      } finally {
-        if (renewTimer) {
+    if (acquired !== 'OK') {
+      return waiter()
+    }
+
+    let expiresAt = startedAt + leaseMs
+    let ended = false
+    const deadline = startedAt + maxHoldMs
+    const lease: CacheSingleFlightLease = {
+      isActive: () => !ended && performance.now() < expiresAt
+    }
+    const renewIntervalMs = options.renewIntervalMs ?? Math.max(100, Math.floor(leaseMs / 2))
+    let renewTimer: ReturnType<typeof setInterval> | undefined
+
+    if (renewIntervalMs > 0 && renewIntervalMs < leaseMs) {
+      let renewalPending = false
+      renewTimer = setInterval(() => {
+        if (!lease.isActive()) {
           clearInterval(renewTimer)
+          return
         }
-        await this.runCommand(`release("${key}")`, () => this.client.eval(RELEASE_SCRIPT, 1, lockKey, token))
-      }
+        if (renewalPending) return
+
+        renewalPending = true
+        const sentAt = performance.now()
+        void this.runCommand(`renew("${lockKey}")`, () =>
+          this.client.eval(RENEW_SCRIPT, 1, lockKey, token, String(leaseMs), String(maxHoldMs))
+        )
+          .then((ttl) => {
+            if (typeof ttl === 'number' && ttl > 0) {
+              expiresAt = Math.min(deadline, sentAt + ttl)
+            } else {
+              ended = true
+              clearInterval(renewTimer)
+            }
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            renewalPending = false
+          })
+      }, renewIntervalMs)
+      renewTimer.unref?.()
     }
 
-    return waiter()
-  }
-
-  private startLeaseRenewal(
-    lockKey: string,
-    token: string,
-    options: CacheSingleFlightExecutionOptions
-  ): ReturnType<typeof setInterval> | undefined {
-    const renewIntervalMs = options.renewIntervalMs ?? Math.max(100, Math.floor(options.leaseMs / 2))
-    if (renewIntervalMs <= 0 || renewIntervalMs >= options.leaseMs) {
-      return undefined
+    try {
+      return await worker(lease)
+    } finally {
+      ended = true
+      clearInterval(renewTimer)
+      await this.runCommand(`release("${key}")`, () => this.client.eval(RELEASE_SCRIPT, 1, lockKey, token))
     }
-
-    const timer = setInterval(() => {
-      void this.runCommand(`renew("${lockKey}")`, () =>
-        this.client.eval(RENEW_SCRIPT, 1, lockKey, token, String(options.leaseMs))
-      ).catch(() => undefined)
-    }, renewIntervalMs)
-    timer.unref?.()
-    return timer
   }
 
   private normalizeCommandTimeoutMs(value: number | undefined): number | undefined {
