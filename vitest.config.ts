@@ -30,7 +30,7 @@ export default defineConfig({
         test: {
           name: 'unit',
           setupFiles: ['./tests/setup.ts'],
-          exclude: ['**/node_modules/**', '**/dist/**', '**/docs-web/**'],
+          exclude: ['**/node_modules/**', '**/dist/**', '**/docs-web/**', 'tests/cluster/**'],
           environment: 'node',
           globals: true
         }
@@ -49,7 +49,20 @@ export default defineConfig({
           environment: 'node',
           globals: true
         }
-      }
+      },
+      ...(process.env.REDIS_CLUSTER_NODES
+        ? [
+            {
+              test: {
+                name: 'redis-cluster',
+                include: ['tests/cluster/**/*.test.ts'],
+                environment: 'node' as const,
+                globals: true,
+                testTimeout: 20_000
+              }
+            }
+          ]
+        : [])
     ]
   }
 })

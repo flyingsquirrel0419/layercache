@@ -566,6 +566,8 @@ new RedisLayer({
 
 `commandTimeoutMs` applies a per-command timeout to Redis round-trips. When a Redis command exceeds this threshold, the layer surfaces an error so `CacheStack` can trigger graceful degradation instead of waiting on a slow dependency indefinitely.
 
+For a sharded deployment, see [Redis Cluster](/docs/distributed#redis-cluster).
+
 ### DiskLayer
 
 Persistent file-based caching with atomic writes and optional at-rest protection.

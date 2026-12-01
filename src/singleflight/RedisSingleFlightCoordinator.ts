@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto'
-import type Redis from 'ioredis'
+import type { Cluster, Redis } from 'ioredis'
 import type { CacheSingleFlightCoordinator, CacheSingleFlightExecutionOptions } from '../types'
 
 interface RedisSingleFlightCoordinatorOptions {
   /** Redis client used for lock acquisition, renewal, and release. */
-  client: Redis
+  client: Redis | Cluster
   /** Redis key prefix for single-flight locks. Defaults to `layercache:singleflight`. */
   prefix?: string
   /** Per-command timeout in milliseconds for Redis operations. */
@@ -26,7 +26,7 @@ return 0
 `
 
 export class RedisSingleFlightCoordinator implements CacheSingleFlightCoordinator {
-  private readonly client: Redis
+  private readonly client: Redis | Cluster
   private readonly prefix: string
   private readonly commandTimeoutMs: number | undefined
 

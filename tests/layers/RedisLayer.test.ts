@@ -1,10 +1,24 @@
 import { Transform } from 'node:stream'
-import type Redis from 'ioredis'
+import type { Cluster, Redis } from 'ioredis'
 import { describe, expect, it, vi } from 'vitest'
 import { RedisLayer } from '../../src/layers/RedisLayer'
 import { JsonSerializer } from '../../src/serialization/JsonSerializer'
 import { MsgpackSerializer } from '../../src/serialization/MsgpackSerializer'
 import { createTestRedis, realRedisTest } from '../helpers/test-redis'
+
+describe('RedisLayer Cluster client checks', () => {
+  it('rejects an ioredis keyPrefix that would disagree with cluster-wide scans', () => {
+    const client = { nodes: vi.fn(), options: { keyPrefix: 'client:' } } as unknown as Cluster
+    expect(() => new RedisLayer({ client, prefix: 'layer:' })).toThrow(/layer prefix instead of ioredis keyPrefix/)
+  })
+
+  it('does not report success or an empty keyspace when no cluster primary is known', async () => {
+    const client = { nodes: vi.fn(() => []), status: 'ready', options: {} } as unknown as Cluster
+    const layer = new RedisLayer({ client, prefix: 'layer:' })
+    await expect(layer.keys()).rejects.toThrow(/no known primary/)
+    await expect(layer.ping()).resolves.toBe(false)
+  })
+})
 
 async function sleep(ms: number): Promise<void> {
   await new Promise((resolve) => {
