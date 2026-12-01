@@ -1,6 +1,7 @@
 import type Redis from 'ioredis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CacheStack } from '../../src/CacheStack'
+import { createStoredValueEnvelope } from '../../src/internal/StoredValue'
 import * as TtlResolverModule from '../../src/internal/TtlResolver'
 import { MemoryLayer } from '../../src/layers/MemoryLayer'
 import { RedisLayer } from '../../src/layers/RedisLayer'
@@ -943,6 +944,34 @@ describe('operational features', () => {
 
     await expect(cache.get('user:1', fetcher)).resolves.toBe('fresh')
     expect(fetcher).toHaveBeenCalledTimes(1)
+  })
+
+  it('rechecks a stale-if-error hit before refetching when the coordinator degrades', async () => {
+    const layer = new MemoryLayer({ ttl: 60_000 })
+    const fetcher = vi.fn(async () => 'unneeded-fetch')
+    const requestKey = 'user:1'
+    await layer.set(
+      requestKey,
+      createStoredValueEnvelope({
+        kind: 'value',
+        value: 'stale',
+        freshTtlMs: 1_000,
+        staleIfErrorMs: 60_000,
+        now: Date.now() - 2_000
+      })
+    )
+    const cache = new CacheStack([layer], {
+      gracefulDegradation: true,
+      singleFlightCoordinator: {
+        async execute(key) {
+          await layer.set(key, 'fresh-from-peer')
+          throw new Error('coordinator offline')
+        }
+      }
+    })
+
+    await expect(cache.get(requestKey, fetcher)).resolves.toBe('fresh-from-peer')
+    expect(fetcher).not.toHaveBeenCalled()
   })
 
   it('surfaces single-flight coordinator failures when graceful degradation is disabled', async () => {
