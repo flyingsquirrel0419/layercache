@@ -69,6 +69,10 @@ jobs:
         id: build
         run: npm run build:all
 
+      - name: Smoke test installed npm CLI
+        id: packed_cli
+        run: npm run test:packed-cli
+
       - name: Validation summary
         if: always()
         shell: bash
