@@ -9,6 +9,7 @@ Step-by-step instructions for migrating to layercache from other caching librari
 ## Table of Contents
 
 - [Upgrading to 6.0](#upgrading-to-60)
+- [Upgrading to 5.0](#upgrading-to-50)
 - [Upgrading to 4.0](#upgrading-to-40)
 - [Upgrading to 3.0](#upgrading-to-30)
 - [From node-cache-manager](#from-node-cache-manager)
@@ -25,6 +26,14 @@ Step-by-step instructions for migrating to layercache from other caching librari
 - Fetchers receive `context.signal`. Existing fetchers can ignore it, but passing it to the origin client stops work after timeout, disconnect or lease loss. If you construct a `CacheFetcherContext` in tests or adapters, supply an `AbortSignal`.
 - For a sharded deployment, use a single `RedisLayer` backed by `ioredis.Cluster`. Keep a separate key prefix for data, and keep the shared `RedisTagIndex` on a standalone or Sentinel-backed client.
 - `failureBackoff`, `evictOnError`, and conditional `expireByKey` are opt-in. Verify supported backends before relying on selective deletion. A conditional expiry does not invalidate other processes' in-memory copies.
+
+## Upgrading to 5.0
+
+If you are upgrading from 4.x or earlier, apply the 5.0 changes before rolling out 6.0. The [5.0 migration guide](https://layercache.flyingsquirrel.me/docs/migration#upgrading-to-50) shows how to:
+
+- Provide an explicit `keyResolver` for tRPC and GraphQL that includes every input and request-context attribute affecting the response.
+- Use an explicit `keyResolver` for authenticated Express and Hono responses that you intentionally cache.
+- Configure `RedisInvalidationBus.requireSignature` if your deployment needs to reject unsigned invalidations.
 
 ## Upgrading to 4.0
 
