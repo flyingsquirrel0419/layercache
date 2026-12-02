@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="#quick-start">Quick start</a> · <a href="#demo">Demo</a> · <a href="./docs/api.md">API reference</a> · <a href="./docs/migration-guide.md">Migration</a>
+  <a href="#quick-start">Quick start</a> · <a href="https://layercache.flyingsquirrel.me/demo">▶ Try the live demo</a> · <a href="./docs/api.md">API reference</a> · <a href="./docs/migration-guide.md">Migration</a>
 </p>
 
 <p align="center">
@@ -47,6 +47,8 @@ await cache.disconnect()
 ```
 
 ## Demo
+
+[Run 100 simultaneous requests in your browser](https://layercache.flyingsquirrel.me/demo) and compare how many calls reach the origin with and without single-flight. No installation or sign-in.
 
 <details>
 <summary>Watch the cache stampede demo</summary>
