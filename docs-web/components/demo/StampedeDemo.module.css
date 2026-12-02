@@ -1,0 +1,104 @@
+.demo {
+  width: min(100%, 58rem);
+  margin: 2rem auto 3rem;
+  padding: clamp(1.1rem, 4vw, 3rem);
+  color: #ecf8ff;
+  background: radial-gradient(ellipse at top right, #193747, transparent 65%), #111c2b;
+  border: 1px solid #365064;
+  border-radius: 1.5rem;
+}
+
+.eyebrow {
+  color: #94f0db;
+  font-family: ui-monospace, monospace;
+  font-size: 0.78rem;
+  letter-spacing: 0.14em;
+}
+
+.demo h1 {
+  max-width: 18ch;
+  margin: 0.45rem 0;
+  font-size: clamp(2rem, 5vw, 3.6rem);
+  line-height: 1.08;
+  letter-spacing: -0.045em;
+  color: inherit;
+}
+
+.intro, .note, .card p:not(.number) {
+  color: #bed0de;
+}
+
+.intro { max-width: 52ch; }
+
+.run {
+  display: inline-flex;
+  align-items: center;
+  min-height: 48px;
+  margin: 0.5rem 0 1.35rem;
+  padding: 0.6rem 1.2rem;
+  border-radius: 0.65rem;
+  background: #96f2db;
+  color: #102826;
+  font: inherit;
+  font-weight: 750;
+  cursor: pointer;
+}
+
+.run:disabled { cursor: wait; opacity: 0.75; }
+.run:focus-visible, .link:focus-visible { outline: 2px solid #f6faff; outline-offset: 4px; }
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.85rem;
+}
+
+.card {
+  min-width: 0;
+  padding: 1.05rem;
+  border: 1px solid #365064;
+  border-radius: 0.9rem;
+  background: #172637;
+}
+
+.card h2 {
+  margin: 0;
+  padding: 0;
+  border: none;
+  color: #ecf8ff;
+  font-size: 0.96rem;
+}
+
+.card p { margin: 0.25rem 0; }
+
+.card .number {
+  color: #effaff;
+  font-size: clamp(2.3rem, 6vw, 3.9rem);
+  line-height: 1.12;
+  font-variant-numeric: tabular-nums;
+  font-weight: 750;
+}
+
+.track {
+  margin: 0.85rem 0;
+  height: 0.45rem;
+  overflow: hidden;
+  border-radius: 1rem;
+  background: #344758;
+}
+
+.track span { display: block; height: 100%; transition: width 380ms ease-out; }
+.baseline { background: #ffbf80; }
+.guarded { background: #96f2db; }
+.status { min-height: 3rem; color: #aff9e7; font-weight: 650; }
+.note { max-width: 57ch; font-size: 0.89rem; }
+.demo .link { color: #aff9e7; text-decoration: underline; }
+
+@media (max-width: 460px) {
+  .grid { grid-template-columns: minmax(0, 1fr); }
+  .demo { margin-top: 0.75rem; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .track span { transition: none; }
+}
