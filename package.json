@@ -61,6 +61,7 @@
     "build": "tsup src/index.ts src/cli.ts src/edge.ts --format esm,cjs --dts --clean",
     "build:all": "npm run build",
     "test": "vitest run --project unit",
+    "test:packed-cli": "node scripts/smoke-packed-cli.mjs",
     "test:coverage": "vitest run --coverage --project unit",
     "test:integration": "vitest run --project real-redis",
     "test:cluster": "vitest run --project redis-cluster",
