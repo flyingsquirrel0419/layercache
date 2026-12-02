@@ -1,0 +1,9 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "excludeFiles": [
+    "2026-07-16-3d-landing-design.md"
+  ],
+  "rules": [
+    "For a no-Redis quick start, use the README example: import CacheStack and MemoryLayer from layercache, pass layers as an array to CacheStack, and use cache.get(key, fetcher). TTLs are milliseconds."
+  ]
+}
