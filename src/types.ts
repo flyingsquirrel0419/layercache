@@ -381,7 +381,7 @@ export interface InvalidationBus {
   publish(message: InvalidationMessage): Promise<void>
 }
 
-/** Timing controls for a distributed single-flight execution. */
+/** Controls for a distributed single-flight execution. */
 export interface CacheSingleFlightExecutionOptions {
   /** Lease duration in milliseconds for the worker lock. */
   leaseMs: number
@@ -393,6 +393,8 @@ export interface CacheSingleFlightExecutionOptions {
   maxHoldMs?: number
   /** Optional interval in milliseconds for renewing a worker lock lease. */
   renewIntervalMs?: number
+  /** Diagnostic for a Redis release failure when the worker has already rejected. */
+  onReleaseError?: (error: unknown) => void | Promise<void>
 }
 
 /** Lease information a coordinator may provide to its worker. */
