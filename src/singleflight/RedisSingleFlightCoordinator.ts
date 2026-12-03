@@ -81,12 +81,30 @@ export class RedisSingleFlightCoordinator implements CacheSingleFlightCoordinato
 
     if (acquired === 'OK') {
       const lease = this.watchLease(key, lockKey, token, leaseMs, maxHoldMs, options.renewIntervalMs, acquireStartedAt)
-      try {
-        return await worker(lease)
-      } finally {
+      const release = async () => {
         lease.stop()
         await this.runCommand(`release("${key}")`, () => this.client.eval(RELEASE_SCRIPT, 1, lockKey, token))
       }
+
+      let result: T
+      try {
+        result = await worker(lease)
+      } catch (workerError) {
+        try {
+          await release()
+        } catch (releaseError) {
+          // Diagnostics cannot mask the worker's rejection, even if they fail.
+          try {
+            void Promise.resolve(options.onReleaseError?.(releaseError)).catch(() => undefined)
+          } catch {
+            // A synchronous diagnostic failure must not mask it either.
+          }
+        }
+        throw workerError
+      }
+
+      await release()
+      return result
     }
 
     return waiter()

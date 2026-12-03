@@ -141,6 +141,12 @@ const cache = new CacheStack([/* ... */], {
 
 The lease check is not an atomic fence for writes already dispatched or queued in write-behind mode. The Redis client needs permission to run `EVAL` and the scripts' `TIME`, `SET`, `GET`, `PEXPIRE`, and `DEL` commands.
 
+If the origin fetch rejects and releasing the Redis lock also fails, the
+origin error takes precedence. LayerCache reports the release failure as a
+separate `single-flight` error with `phase: 'release'`. Graceful degradation
+does not retry the failed origin call outside the lock. A release failure
+after a successful worker is still treated as a coordinator error.
+
 ### Custom Prefix
 
 ```tsx
