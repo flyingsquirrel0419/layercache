@@ -427,6 +427,7 @@ export class CacheStackReader {
 
       let workerFailed = false
       let workerError: unknown
+      let releaseFailedAfterWorker = false
       const { evictionBaseline, ...publicFetcherMetadata } = fetcherContext
       const populate: SingleFlightWorker<T> = async (lease) => {
         try {
@@ -466,20 +467,33 @@ export class CacheStackReader {
         const execute = (worker: SingleFlightWorker<T>, waiter: () => Promise<T | undefined>) =>
           coordinator.execute(
             key,
-            this.resolveSingleFlightOptions(),
+            {
+              ...this.resolveSingleFlightOptions(),
+              onReleaseError: (error) => {
+                releaseFailedAfterWorker = true
+                this.options.emitError('single-flight', {
+                  key,
+                  phase: 'release',
+                  degraded: false,
+                  error: this.options.formatError(error)
+                })
+              }
+            },
             (lease) => this.withLeaseSignal(lease, taskController, () => worker(lease)),
             waiter
           )
         try {
           return await execute(fetchTask, () => this.waitForFreshValue(key, signal, options, fetchTask, execute))
         } catch (error) {
-          // A revoked lease or cancelled operation must not fall back to
-          // another origin fetch outside the coordinator.
+          // A release failure must not send a failed origin fetch through
+          // the unlocked fallback. Revoked leases and cancellations cannot retry either.
           if (
             signal.aborted ||
             error instanceof CacheFailureBackoffError ||
             error instanceof EvictingFetcherError ||
-            (backoffDuration !== undefined && workerFailed && Object.is(error, workerError)) ||
+            ((backoffDuration !== undefined || releaseFailedAfterWorker) &&
+              workerFailed &&
+              Object.is(error, workerError)) ||
             error instanceof SingleFlightLeaseLostError ||
             !this.options.isGracefulDegradationEnabled()
           ) {

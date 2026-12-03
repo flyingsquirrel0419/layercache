@@ -1127,6 +1127,12 @@ A fetch that loses its lease while waiting to write skips the cache write.
 Lease-protected fetch results write through to remote layers instead of going
 into the write-behind queue. A backend write already in flight cannot be recalled.
 
+If the origin fetch rejects and releasing the Redis lock also fails, the
+origin error takes precedence. LayerCache reports the release failure as a
+separate `single-flight` error with `phase: 'release'`. Graceful degradation
+does not retry the failed origin call outside the lock. A release failure
+after a successful worker is still treated as a coordinator error.
+
 ### Cross-Server L1 Invalidation
 
 ```ts
