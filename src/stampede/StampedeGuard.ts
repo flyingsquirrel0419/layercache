@@ -88,6 +88,7 @@ export class StampedeGuard {
   }
 
   private detachTimedOutEntry(key: string, entry: InFlightEntry): void {
+    if (entry.timedOut || this.inFlight.get(key) !== entry) return
     entry.timedOut = true
     this.inFlight.delete(key)
     this.onEntryTimeout?.(key)
@@ -103,6 +104,8 @@ export class StampedeGuard {
         entry.timeoutError ??= new Error(
           `StampedeGuard: task for key "${key.slice(0, 64)}${key.length > 64 ? '...' : ''}" timed out after ${timeoutMs}ms.`
         )
+        // Existing waiters keep their own deadline; new callers must not join this task.
+        this.detachTimedOutEntry(key, entry)
         reject(entry.timeoutError)
       }, timeoutMs)
 
@@ -130,9 +133,7 @@ export class StampedeGuard {
     }
 
     if (entry.timeoutError) {
-      // A later caller gets its own wait window. Do not cancel or detach the
-      // shared fetch while any caller is still waiting for it.
-      if (current === entry) this.detachTimedOutEntry(key, entry)
+      // Detachment allows retries, but only the last waiter can cancel the old task.
       entry.cancel?.(entry.timeoutError)
     }
   }
