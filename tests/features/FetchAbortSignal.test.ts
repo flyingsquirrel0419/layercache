@@ -39,6 +39,71 @@ describe('read-through fetch cancellation', () => {
     await cache.disconnect()
   })
 
+  it.each(['stale-if-error', 'miss'] as const)(
+    'does not abort a background fetch that a foreground %s still needs',
+    async (mode) => {
+      vi.useFakeTimers()
+      const cache = new CacheStack([new MemoryLayer()], {
+        backgroundRefreshTimeoutMs: 50,
+        stampedeEntryTimeoutMs: 100
+      })
+      await cache.set('key', 'old', {
+        ttl: 1,
+        staleWhileRevalidate: 9,
+        staleIfError: mode === 'stale-if-error' ? 100 : 0
+      })
+      await vi.advanceTimersByTimeAsync(2)
+      let finish!: (value: string) => void
+      const work = new Promise<string>((resolve) => {
+        finish = resolve
+      })
+      const refresh = vi.fn((context: CacheFetcherContext<string>) => Promise.race([work, untilAborted(context)]))
+      const foreground = vi.fn(async () => 'separate fetch')
+      try {
+        await expect(cache.get('key', refresh)).resolves.toBe('old')
+        await vi.advanceTimersByTimeAsync(20)
+        const read = cache.get('key', foreground).then(
+          (value) => ({ value }),
+          (error: unknown) => ({ error })
+        )
+        await vi.advanceTimersByTimeAsync(30)
+
+        expect(refresh).toHaveBeenCalledOnce()
+        expect(refresh.mock.calls[0]?.[0].signal.aborted).toBe(false)
+        expect(cache.getMetrics().refreshErrors).toBe(1)
+        expect(cache.getStats().backgroundRefreshes).toBe(0)
+        finish('fresh')
+        await expect(read).resolves.toEqual({ value: 'fresh' })
+        await expect(cache.get('key')).resolves.toBe('fresh')
+        expect(foreground).not.toHaveBeenCalled()
+        expect(cache.getMetrics().refreshErrors).toBe(1)
+      } finally {
+        finish('fresh')
+        await cache.disconnect()
+      }
+    }
+  )
+
+  it('still aborts a lone background refresh with stampede prevention disabled', async () => {
+    vi.useFakeTimers()
+    const cache = new CacheStack([new MemoryLayer()], {
+      backgroundRefreshTimeoutMs: 50,
+      stampedePrevention: false
+    })
+    await cache.set('key', 'old', { ttl: 1, staleWhileRevalidate: 1_000 })
+    await vi.advanceTimersByTimeAsync(2)
+    const refresh = vi.fn(untilAborted)
+    try {
+      await expect(cache.get('key', refresh)).resolves.toBe('old')
+      await vi.advanceTimersByTimeAsync(50)
+      expect(refresh).toHaveBeenCalledOnce()
+      expect(refresh.mock.calls[0]?.[0].signal.aborted).toBe(true)
+      expect(cache.getStats().backgroundRefreshes).toBe(0)
+    } finally {
+      await cache.disconnect()
+    }
+  })
+
   it('aborts both foreground and background fetches during disconnect', async () => {
     const cache = new CacheStack([new MemoryLayer({ ttl: 60_000 })])
     await cache.set('stale-key', 'stale', { ttl: 1, staleWhileRevalidate: 1_000 })
