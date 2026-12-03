@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { CacheStack } from '../../src/CacheStack'
 import { MemoryLayer } from '../../src/layers/MemoryLayer'
 import { StampedeGuard } from '../../src/stampede/StampedeGuard'
+import type { CacheFetcherContext } from '../../src/types'
 
 describe('Stampede prevention', () => {
   it('runs the fetcher once for concurrent requests', async () => {
@@ -129,6 +130,90 @@ describe('Stampede prevention', () => {
 
     const result = await guard.execute('retry-key', async () => 'success')
     expect(result).toBe('success')
+  })
+
+  it('lets new reads replace a timed-out fetch without cancelling its existing waiter', async () => {
+    vi.useFakeTimers()
+    const cache = new CacheStack([new MemoryLayer()], { stampedeEntryTimeoutMs: 100 })
+    let finishOld!: (value: string) => void
+    let finishNew!: (value: string) => void
+    const oldWork = new Promise<string>((resolve) => {
+      finishOld = resolve
+    })
+    const newWork = new Promise<string>((resolve) => {
+      finishNew = resolve
+    })
+    const oldFetcher = vi.fn((_context: CacheFetcherContext<string>) => oldWork)
+    const newFetcher = vi.fn(() => newWork)
+    const unexpected = vi.fn(async () => 'unexpected')
+    try {
+      const first = expect(cache.get('hot', oldFetcher)).rejects.toThrow(/timed out/)
+      await vi.advanceTimersByTimeAsync(50)
+      const existing = cache.get('hot', unexpected)
+      await vi.advanceTimersByTimeAsync(50)
+      await first
+      expect(oldFetcher.mock.calls[0]?.[0].signal.aborted).toBe(false)
+
+      const replacement = cache.get('hot', newFetcher)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(newFetcher).toHaveBeenCalledOnce()
+      finishNew('replacement')
+      await expect(replacement).resolves.toBe('replacement')
+
+      // This waiter joined later and is still within its own deadline.
+      finishOld('old')
+      await expect(existing).resolves.toBe('old')
+      await expect(cache.get('hot')).resolves.toBe('replacement')
+      expect(unexpected).not.toHaveBeenCalled()
+    } finally {
+      finishOld('old')
+      finishNew('replacement')
+      await cache.disconnect()
+      vi.useRealTimers()
+    }
+  })
+
+  it('cancels detached work after the last old waiter times out without detaching its replacement', async () => {
+    vi.useFakeTimers()
+    const onEntryTimeout = vi.fn()
+    const guard = new StampedeGuard({ maxInFlight: 2, entryTimeoutMs: 100, onEntryTimeout })
+    const cancelOld = vi.fn()
+    const cancelNew = vi.fn()
+    const unexpected = vi.fn(async () => 'unexpected')
+    let finishOld!: (value: string) => void
+    let finishNew!: (value: string) => void
+    const oldWork = new Promise<string>((resolve) => {
+      finishOld = resolve
+    })
+    const newWork = new Promise<string>((resolve) => {
+      finishNew = resolve
+    })
+    try {
+      const first = expect(guard.execute('hot', () => oldWork, cancelOld)).rejects.toThrow(/timed out/)
+      await vi.advanceTimersByTimeAsync(50)
+      const existing = expect(guard.execute('hot', unexpected)).rejects.toThrow(/timed out/)
+      await vi.advanceTimersByTimeAsync(50)
+      await first
+      expect(cancelOld).not.toHaveBeenCalled()
+
+      const replacement = guard.execute('hot', () => newWork, cancelNew)
+      await expect(guard.execute('another', unexpected)).rejects.toThrow(/in-flight limit/)
+      await vi.advanceTimersByTimeAsync(50)
+      await existing
+      expect(cancelOld).toHaveBeenCalledOnce()
+      expect(cancelNew).not.toHaveBeenCalled()
+      expect(onEntryTimeout).toHaveBeenCalledExactlyOnceWith('hot')
+
+      const joined = guard.execute('hot', unexpected)
+      finishNew('replacement')
+      await expect(replacement).resolves.toBe('replacement')
+      await expect(joined).resolves.toBe('replacement')
+      expect(unexpected).not.toHaveBeenCalled()
+    } finally {
+      finishOld('old')
+      finishNew('replacement')
+      vi.useRealTimers()
+    }
   })
 
   it('does not let timed-out work bypass maxInFlight', async () => {
