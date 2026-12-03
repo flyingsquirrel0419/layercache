@@ -41,12 +41,18 @@ export class StampedeGuard {
   /**
    * Deduplicates concurrent work for the same key in this process.
    */
-  async execute<T>(key: string, task: () => Promise<T>, cancel?: (reason: Error) => void): Promise<T> {
+  async execute<T>(
+    key: string,
+    task: () => Promise<T>,
+    cancel?: (reason: Error) => void,
+    waiterSignal?: AbortSignal
+  ): Promise<T> {
+    waiterSignal?.throwIfAborted()
     const existing = this.inFlight.get(key) as InFlightEntry<T> | undefined
     if (existing) {
       existing.references += 1
       try {
-        return await this.waitForEntry(key, existing, existing.promise)
+        return await this.waitForEntry(key, existing, waiterSignal)
       } finally {
         this.releaseEntry(key, existing)
       }
@@ -74,7 +80,7 @@ export class StampedeGuard {
     )
 
     try {
-      return await this.waitForEntry(key, entry, entry.promise)
+      return await this.waitForEntry(key, entry, waiterSignal)
     } finally {
       this.releaseEntry(key, entry)
     }
@@ -93,8 +99,37 @@ export class StampedeGuard {
     this.onEntryTimeout?.(key)
   }
 
-  private waitForEntry<T>(key: string, entry: InFlightEntry<T>, promise: Promise<T>): Promise<T> {
-    return this.entryTimeoutMs ? this.withTimeout(key, entry, promise, this.entryTimeoutMs) : promise
+  private waitForEntry<T>(key: string, entry: InFlightEntry<T>, waiterSignal?: AbortSignal): Promise<T> {
+    const promise = this.entryTimeoutMs
+      ? this.withTimeout(key, entry, entry.promise, this.entryTimeoutMs)
+      : entry.promise
+    if (!waiterSignal) return promise
+
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => {
+        if (entry.references > 1) {
+          // A background refresh can stop waiting without cancelling a joined foreground read.
+          reject(waiterSignal.reason)
+        } else {
+          // Keep a lone background refresh tracked until its task observes cancellation/settles.
+          // New callers must not join work whose controller has already been aborted.
+          if (this.inFlight.get(key) === entry) this.detachTimedOutEntry(key, entry)
+          entry.cancel?.(waiterSignal.reason)
+        }
+      }
+      waiterSignal.addEventListener('abort', onAbort, { once: true })
+      const cleanup = () => waiterSignal.removeEventListener('abort', onAbort)
+      promise.then(
+        (value) => {
+          cleanup()
+          resolve(value)
+        },
+        (error: unknown) => {
+          cleanup()
+          reject(error)
+        }
+      )
+    })
   }
 
   private withTimeout<T>(key: string, entry: InFlightEntry<T>, promise: Promise<T>, timeoutMs: number): Promise<T> {

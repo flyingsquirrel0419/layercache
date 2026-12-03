@@ -410,14 +410,15 @@ export class CacheStackReader {
       currentValue: undefined,
       state: 'miss'
     },
-    refreshController?: AbortController
+    refreshSignal?: AbortSignal
   ): Promise<T | undefined> {
     const backoffDuration = this.resolveFailureBackoffDuration(options)
     const clearEpoch = expectedClearEpoch ?? this.options.maintenance.currentClearEpoch()
     const keyEpoch = expectedKeyEpoch ?? this.options.maintenance.currentKeyEpoch(key)
     // Only the task chosen by the guard registers its controller. Other
     // callers merely wait on that task and cannot cancel it themselves.
-    let controller: AbortController | undefined = refreshController
+    refreshSignal?.throwIfAborted()
+    let controller: AbortController | undefined
     const singleFlightTask = async (): Promise<T | undefined> => {
       const taskController = controller ?? new AbortController()
       controller = taskController
@@ -504,10 +505,20 @@ export class CacheStackReader {
     }
 
     if (this.options.stampedePrevention === false) {
-      return singleFlightTask()
+      if (!refreshSignal) return singleFlightTask()
+      const abort = () => controller?.abort(refreshSignal.reason)
+      refreshSignal.addEventListener('abort', abort, { once: true })
+      try {
+        return await singleFlightTask()
+      } finally {
+        refreshSignal.removeEventListener('abort', abort)
+      }
     }
 
-    return this.options.stampedeGuard.execute(key, singleFlightTask, (error) => controller?.abort(error))
+    const cancel = (error: Error) => controller?.abort(error)
+    return refreshSignal
+      ? this.options.stampedeGuard.execute(key, singleFlightTask, cancel, refreshSignal)
+      : this.options.stampedeGuard.execute(key, singleFlightTask, cancel)
   }
 
   private async withLeaseSignal<T>(
@@ -875,7 +886,16 @@ export class CacheStackReader {
           controller.signal.throwIfAborted()
         }
         this.options.metricsCollector.increment('refreshes')
-        await this.fetchWithGuards(key, fetcher, options, clearEpoch, keyEpoch, false, fetcherContext, controller)
+        await this.fetchWithGuards(
+          key,
+          fetcher,
+          options,
+          clearEpoch,
+          keyEpoch,
+          false,
+          fetcherContext,
+          controller.signal
+        )
       } catch (error) {
         if (
           error instanceof CacheFailureBackoffError ||
