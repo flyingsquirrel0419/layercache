@@ -43,6 +43,7 @@ import { CircuitBreakerManager } from './internal/CircuitBreakerManager'
 import { FailureBackoff } from './internal/FailureBackoff'
 import { FetchRateLimiter } from './internal/FetchRateLimiter'
 import { MetricsCollector } from './internal/MetricsCollector'
+import { validateRedisTagIndexAuthority } from './internal/RedisTagIndexAuthority'
 import { isStoredValueEnvelope, resolveStoredValue } from './internal/StoredValue'
 import { TtlResolver } from './internal/TtlResolver'
 import { TagIndex } from './invalidation/TagIndex'
@@ -191,6 +192,7 @@ export class CacheStack extends EventEmitter {
     }
 
     this.validateConfiguration()
+    validateRedisTagIndexAuthority(options.tagIndex, layers)
 
     const maxProfileEntries = options.maxProfileEntries ?? DEFAULT_MAX_PROFILE_ENTRIES
     this.maintenance = new CacheStackMaintenance(options.writeCoordination)

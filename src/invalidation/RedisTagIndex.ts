@@ -1,8 +1,26 @@
 import type Redis from 'ioredis'
-import type { CacheLogger, CacheTagIndex } from '../types'
+import { VALIDATE_REDIS_TAG_INDEX_AUTHORITY, matchesRedisValueLocation } from '../internal/RedisTagIndexAuthority'
+import type { CacheLayer, CacheLogger, CacheTagIndex } from '../types'
 import { PatternMatcher } from './PatternMatcher'
 
 const DEFAULT_KNOWN_KEYS_SHARDS = 16
+
+const MAX_PRUNE_ATTEMPTS = 3
+const PRUNE_MISSING_KEY = `
+local key = ARGV[1]
+local tags = tonumber(ARGV[2])
+if redis.call('EXISTS', KEYS[1]) > 0 then return 1 end
+-- The key's tag associations may have changed since the client read them.
+if redis.call('SCARD', KEYS[2]) ~= tags then return -1 end
+for i = 1, tags do
+  if redis.call('SISMEMBER', KEYS[2], ARGV[i + 2]) == 0 then return -1 end
+end
+redis.call('SREM', KEYS[3], key)
+redis.call('SREM', KEYS[4], key)
+for i = 5, #KEYS do redis.call('SREM', KEYS[i], key) end
+redis.call('DEL', KEYS[2])
+return 0
+`
 
 interface RedisTagIndexOptions {
   /** Redis client used for tag and known-key sets. */
@@ -15,6 +33,12 @@ interface RedisTagIndexOptions {
   knownKeysShards?: number
   /** Optional logger for legacy index warnings. */
   logger?: CacheLogger
+  /**
+   * Optional RedisLayer key prefix when that layer is the only authoritative store
+   * and uses this same standalone/Sentinel primary and database. Enables lazy
+   * cleanup of missing values. Leave unset for independent or multi-layer storage.
+   */
+  authoritativeValuePrefix?: string
 }
 
 interface RedisTagIndexMigrationResult {
@@ -27,6 +51,7 @@ export class RedisTagIndex implements CacheTagIndex {
   private readonly scanCount: number
   private readonly knownKeysShards: number
   private readonly logger?: CacheLogger
+  private readonly authoritativeValuePrefix?: string
   private warnedLegacyKnownKeys = false
 
   constructor(options: RedisTagIndexOptions) {
@@ -35,6 +60,37 @@ export class RedisTagIndex implements CacheTagIndex {
     this.scanCount = options.scanCount ?? 100
     this.knownKeysShards = normalizeKnownKeysShards(options.knownKeysShards)
     this.logger = options.logger
+    this.authoritativeValuePrefix = options.authoritativeValuePrefix
+    if (
+      this.authoritativeValuePrefix !== undefined &&
+      'nodes' in this.client &&
+      typeof this.client.nodes === 'function'
+    ) {
+      throw new Error('RedisTagIndex.authoritativeValuePrefix requires a standalone Redis or Sentinel client.')
+    }
+    if (
+      this.authoritativeValuePrefix !== undefined &&
+      (options.prefix === undefined ||
+        options.prefix.length === 0 ||
+        this.authoritativeValuePrefix.length === 0 ||
+        this.authoritativeValuePrefix.startsWith(`${this.prefix}:`) ||
+        `${this.prefix}:`.startsWith(this.authoritativeValuePrefix))
+    ) {
+      throw new Error(
+        'RedisTagIndex authoritative pruning requires explicit nonempty and disjoint index and value prefixes.'
+      )
+    }
+  }
+
+  [VALIDATE_REDIS_TAG_INDEX_AUTHORITY](layers: readonly CacheLayer[]): void {
+    const prefix = this.authoritativeValuePrefix
+    if (prefix === undefined) return
+    const [layer] = layers
+    if (layers.length !== 1 || layer === undefined || !matchesRedisValueLocation(layer, this.client, prefix)) {
+      throw new Error(
+        'RedisTagIndex authoritative pruning requires a single RedisLayer with the same client and value prefix.'
+      )
+    }
   }
 
   /**
@@ -95,7 +151,14 @@ export class RedisTagIndex implements CacheTagIndex {
    * Returns keys currently associated with a tag.
    */
   async keysForTag(tag: string): Promise<string[]> {
-    return this.client.smembers(this.tagKeysKey(tag))
+    if (this.authoritativeValuePrefix === undefined) {
+      return this.client.smembers(this.tagKeysKey(tag))
+    }
+    const matches = new Set<string>()
+    await this.forEachKeyForTag(tag, (key) => {
+      matches.add(key)
+    })
+    return [...matches]
   }
 
   /**
@@ -108,7 +171,8 @@ export class RedisTagIndex implements CacheTagIndex {
     do {
       const [nextCursor, keys] = await this.client.sscan(tagKey, cursor, 'COUNT', this.scanCount)
       cursor = nextCursor
-      for (const key of keys) {
+      const matches = this.authoritativeValuePrefix === undefined ? keys : await this.filterLiveKeys(keys, tagKey)
+      for (const key of matches) {
         await visitor(key)
       }
     } while (cursor !== '0')
@@ -118,22 +182,11 @@ export class RedisTagIndex implements CacheTagIndex {
    * Returns known keys that start with a prefix.
    */
   async keysForPrefix(prefix: string): Promise<string[]> {
-    const matches = new Set<string>()
-    for (const knownKeysKey of await this.knownKeysKeysForRead()) {
-      let cursor = '0'
-
-      do {
-        const [nextCursor, keys] = await this.client.sscan(knownKeysKey, cursor, 'COUNT', this.scanCount)
-        cursor = nextCursor
-        for (const key of keys) {
-          if (key.startsWith(prefix)) {
-            matches.add(key)
-          }
-        }
-      } while (cursor !== '0')
-    }
-
-    return [...matches]
+    const matches: string[] = []
+    await this.forEachKeyForPrefix(prefix, (key) => {
+      matches.push(key)
+    })
+    return matches
   }
 
   /**
@@ -147,8 +200,10 @@ export class RedisTagIndex implements CacheTagIndex {
       do {
         const [nextCursor, keys] = await this.client.sscan(knownKeysKey, cursor, 'COUNT', this.scanCount)
         cursor = nextCursor
-        for (const key of keys) {
-          if (key.startsWith(prefix) && !visited.has(key)) {
+        const candidates = keys.filter((key) => key.startsWith(prefix) && !visited.has(key))
+        const matches = this.authoritativeValuePrefix === undefined ? candidates : await this.filterLiveKeys(candidates)
+        for (const key of matches) {
+          if (!visited.has(key)) {
             visited.add(key)
             await visitor(key)
           }
@@ -168,29 +223,11 @@ export class RedisTagIndex implements CacheTagIndex {
    * Returns known keys matching a wildcard pattern.
    */
   async matchPattern(pattern: string): Promise<string[]> {
-    const matches = new Set<string>()
-    for (const knownKeysKey of await this.knownKeysKeysForRead()) {
-      let cursor = '0'
-
-      do {
-        const [nextCursor, keys] = await this.client.sscan(
-          knownKeysKey,
-          cursor,
-          'MATCH',
-          pattern,
-          'COUNT',
-          this.scanCount
-        )
-        cursor = nextCursor
-        for (const key of keys) {
-          if (PatternMatcher.matches(pattern, key)) {
-            matches.add(key)
-          }
-        }
-      } while (cursor !== '0')
-    }
-
-    return [...matches]
+    const matches: string[] = []
+    await this.forEachKeyMatchingPattern(pattern, (key) => {
+      matches.push(key)
+    })
+    return matches
   }
 
   /**
@@ -211,8 +248,10 @@ export class RedisTagIndex implements CacheTagIndex {
           this.scanCount
         )
         cursor = nextCursor
-        for (const key of keys) {
-          if (PatternMatcher.matches(pattern, key) && !visited.has(key)) {
+        const candidates = keys.filter((key) => PatternMatcher.matches(pattern, key) && !visited.has(key))
+        const matches = this.authoritativeValuePrefix === undefined ? candidates : await this.filterLiveKeys(candidates)
+        for (const key of matches) {
+          if (!visited.has(key)) {
             visited.add(key)
             await visitor(key)
           }
@@ -262,6 +301,70 @@ export class RedisTagIndex implements CacheTagIndex {
     }
 
     return { migratedKeys }
+  }
+
+  /**
+   * Checks one Redis SSCAN page of known keys. Reuse the returned cursor until
+   * it is null to sweep all shards, including the legacy set. Redis COUNT is a
+   * hint, not a strict page size. This requires authoritativeValuePrefix.
+   */
+  async pruneMissingKeys(cursor = '0:0'): Promise<{ cursor: string | null; scanned: number; missing: number }> {
+    if (this.authoritativeValuePrefix === undefined) {
+      throw new Error('RedisTagIndex.pruneMissingKeys requires authoritativeValuePrefix.')
+    }
+    const sets =
+      this.knownKeysShards === 1 ? this.knownKeysKeys() : [this.legacyKnownKeysKey(), ...this.knownKeysKeys()]
+    const match = /^(0|[1-9]\d*):(0|[1-9]\d*)$/.exec(cursor)
+    const setIndex = match ? Number(match[1]) : -1
+    const scanSet = sets[setIndex]
+    const scanCursor = match?.[2]
+    if (scanSet === undefined || scanCursor === undefined) {
+      throw new Error('RedisTagIndex.pruneMissingKeys received an invalid cursor.')
+    }
+
+    const [next, keys] = await this.client.sscan(scanSet, scanCursor, 'COUNT', this.scanCount)
+    const unique = [...new Set(keys)]
+    const missing = unique.length - (await this.filterLiveKeys(unique)).length
+    const nextCursor = next !== '0' ? `${setIndex}:${next}` : setIndex + 1 < sets.length ? `${setIndex + 1}:0` : null
+    return { cursor: nextCursor, scanned: keys.length, missing }
+  }
+
+  private async filterLiveKeys(keys: string[], discoveredTagKey?: string): Promise<string[]> {
+    const prefix = this.authoritativeValuePrefix
+    if (prefix === undefined || keys.length === 0) return keys
+    const pipeline = this.client.pipeline()
+    for (const key of keys) pipeline.exists(`${prefix}${key}`)
+    const statuses = await pipeline.exec()
+    if (statuses === null || statuses.length !== keys.length) {
+      throw new Error('RedisTagIndex received an incomplete value-existence probe.')
+    }
+
+    const live: string[] = []
+    for (const [index, key] of keys.entries()) {
+      const status = statuses[index]
+      if (status === undefined) throw new Error('RedisTagIndex received an incomplete value-existence reply.')
+      const [error, count] = status
+      if (error) throw error
+      if (count === 1 || count === '1' || (await this.retainIndexedKey(key, `${prefix}${key}`, discoveredTagKey))) {
+        live.push(key)
+      }
+    }
+    return live
+  }
+
+  private async retainIndexedKey(key: string, valueKey: string, discoveredTagKey?: string): Promise<boolean> {
+    const reverse = this.keyTagsKey(key)
+    for (let attempt = 0; attempt < MAX_PRUNE_ATTEMPTS; attempt++) {
+      const tags = await this.client.smembers(reverse)
+      const forward = new Set(tags.map((tag) => this.tagKeysKey(tag)))
+      if (discoveredTagKey !== undefined) forward.add(discoveredTagKey)
+      const keys = [valueKey, reverse, this.knownKeysKeyFor(key), this.legacyKnownKeysKey(), ...forward]
+      const result = await this.client.eval(PRUNE_MISSING_KEY, keys.length, ...keys, key, tags.length, ...tags)
+      if (result === 1 || result === '1') return true
+      if (result === 0 || result === '0') return false
+    }
+    // Keep a contended member rather than removing an association we couldn't verify.
+    return true
   }
 
   private async scanIndexKeys(): Promise<string[]> {
