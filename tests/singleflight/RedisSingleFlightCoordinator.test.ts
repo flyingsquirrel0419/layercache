@@ -45,6 +45,149 @@ describe('RedisSingleFlightCoordinator', () => {
     ).rejects.toThrow(/timed out after 10ms/i)
   })
 
+  it.each([false, true])(
+    'retains the worker rejection when the release diagnostic fails (async=%s)',
+    async (asyncDiagnostic) => {
+      const releaseError = new Error('Redis release failed')
+      const evaluate = vi.fn().mockResolvedValueOnce('OK').mockRejectedValueOnce(releaseError)
+      const coordinator = new RedisSingleFlightCoordinator({ client: { eval: evaluate } as unknown as Redis })
+      const worker = vi.fn().mockRejectedValueOnce(undefined)
+      const waiter = vi.fn()
+      const diagnosticError = new Error('Diagnostic failed')
+      const onReleaseError = vi.fn(() => {
+        if (asyncDiagnostic) return Promise.reject(diagnosticError)
+        throw diagnosticError
+      })
+
+      await expect(
+        coordinator.execute(
+          'user:1',
+          { leaseMs: 1_000, waitTimeoutMs: 100, pollIntervalMs: 10, onReleaseError },
+          worker,
+          waiter
+        )
+      ).rejects.toBe(undefined)
+      expect(worker).toHaveBeenCalledOnce()
+      expect(waiter).not.toHaveBeenCalled()
+      expect(onReleaseError).toHaveBeenCalledExactlyOnceWith(releaseError)
+      expect(evaluate).toHaveBeenCalledTimes(2)
+      const [acquire, release] = evaluate.mock.calls
+      expect(release?.[0]).toContain('ARGV[1]')
+      expect(release?.slice(1)).toEqual([1, 'layercache:singleflight:user%3A1', acquire?.[3]])
+    }
+  )
+
+  it('keeps the worker rejection when the Redis release times out', async () => {
+    vi.useFakeTimers()
+    try {
+      const originError = new Error('Origin unavailable')
+      const evaluate = vi
+        .fn()
+        .mockResolvedValueOnce('OK')
+        .mockReturnValueOnce(new Promise<never>(() => undefined))
+      const coordinator = new RedisSingleFlightCoordinator({
+        client: { eval: evaluate } as unknown as Redis,
+        commandTimeoutMs: 10
+      })
+      const onReleaseError = vi.fn()
+      const operation = coordinator.execute(
+        'user:1',
+        { leaseMs: 1_000, waitTimeoutMs: 100, pollIntervalMs: 10, onReleaseError },
+        async () => {
+          throw originError
+        },
+        async () => expect.unreachable('worker must obtain the lease')
+      )
+      const rejection = expect(operation).rejects.toBe(originError)
+      await vi.advanceTimersByTimeAsync(10)
+      await rejection
+      expect(onReleaseError).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ message: expect.stringContaining('release("user:1") timed out after 10ms') })
+      )
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('surfaces a release error after the worker succeeds', async () => {
+    const releaseError = new Error('Redis release failed')
+    const evaluate = vi.fn().mockResolvedValueOnce('OK').mockRejectedValueOnce(releaseError)
+    const coordinator = new RedisSingleFlightCoordinator({ client: { eval: evaluate } as unknown as Redis })
+    const worker = vi.fn().mockResolvedValueOnce('result')
+    const waiter = vi.fn()
+
+    await expect(
+      coordinator.execute('user:1', { leaseMs: 1_000, waitTimeoutMs: 100, pollIntervalMs: 10 }, worker, waiter)
+    ).rejects.toBe(releaseError)
+    expect(worker).toHaveBeenCalledOnce()
+    expect(waiter).not.toHaveBeenCalled()
+  })
+
+  it.each([false, true])(
+    'does not retry a failed origin after release fails (evictOnError=%s)',
+    async (evictOnError) => {
+      const releaseError = new Error('Redis release failed')
+      const evaluate = vi.fn().mockResolvedValueOnce('OK').mockRejectedValueOnce(releaseError)
+      const coordinator = new RedisSingleFlightCoordinator({ client: { eval: evaluate } as unknown as Redis })
+      const cache = new CacheStack([new MemoryLayer()], {
+        gracefulDegradation: true,
+        singleFlightCoordinator: coordinator
+      })
+      const reported = vi.fn()
+      cache.on('error', reported)
+      const clock = vi.spyOn(Date, 'now')
+      const now = Date.now()
+      const originError = Object.assign(new Error('Origin unavailable'), { status: evictOnError ? 404 : 502 })
+      const fetcher = vi.fn().mockRejectedValueOnce(originError).mockResolvedValueOnce('would mask the origin error')
+
+      try {
+        if (evictOnError) {
+          clock.mockReturnValue(now)
+          await cache.set('user:1', 'stale', { ttl: 1_000, staleIfError: 60_000 })
+          clock.mockReturnValue(now + 1_001)
+        }
+
+        await expect(
+          cache.get('user:1', fetcher, { evictOnError: (error) => evictOnError && error === originError })
+        ).rejects.toBe(originError)
+        expect(fetcher).toHaveBeenCalledOnce()
+        await expect(cache.getEntry('user:1')).resolves.toBeNull()
+        expect(reported).toHaveBeenCalledWith(
+          expect.objectContaining({
+            operation: 'single-flight',
+            phase: 'release',
+            key: 'user:1',
+            degraded: false,
+            error: releaseError.message
+          })
+        )
+        expect(cache.getMetrics().degradedOperations).toBe(0)
+      } finally {
+        clock.mockRestore()
+        await cache.disconnect()
+      }
+    }
+  )
+
+  it('keeps the existing fallback for an ordinary origin rejection when release succeeds', async () => {
+    const evaluate = vi.fn().mockResolvedValueOnce('OK').mockResolvedValueOnce(1)
+    const coordinator = new RedisSingleFlightCoordinator({ client: { eval: evaluate } as unknown as Redis })
+    const cache = new CacheStack([new MemoryLayer()], {
+      gracefulDegradation: true,
+      singleFlightCoordinator: coordinator
+    })
+    const originError = new Error('Origin unavailable')
+    const fetcher = vi.fn().mockRejectedValueOnce(originError).mockResolvedValueOnce('fallback result')
+
+    try {
+      await expect(cache.get('user:1', fetcher)).resolves.toBe('fallback result')
+      expect(fetcher).toHaveBeenCalledTimes(2)
+    } finally {
+      await cache.disconnect()
+    }
+  })
+
   it('aborts the worker before an unrenewed lease can expire', async () => {
     vi.useFakeTimers()
     try {
