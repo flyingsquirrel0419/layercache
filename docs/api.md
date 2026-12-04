@@ -1221,6 +1221,21 @@ const tagIndex = new RedisTagIndex({
 new CacheStack([...], { tagIndex })
 ```
 
+RedisTagIndex updates the forward and reverse membership sets atomically
+on its standalone or Sentinel-backed Redis server when the client may run
+`EVAL` and its `TYPE`, `SMEMBERS`, `SADD`, and `SREM` commands.
+Clients explicitly denied `EVAL` or its read-only `TYPE` preflight use a
+non-atomic update that preserves unchanged memberships. Older clients also
+lack the concurrent-retag guarantee; upgrade all writers sharing the index.
+No index key migration is required.
+
+The cache value and tag membership are separate operations: an invalidation
+that overlaps a tagged write can still miss a value whose tags have not been
+registered yet. Awaiting the write on one caller before starting invalidation
+avoids this window for that write; it is not a distributed transaction. Apply
+an external serialization policy when invalidation must exclude overlapping
+writers across processes or different stores.
+
 ---
 
 ## Event Hooks

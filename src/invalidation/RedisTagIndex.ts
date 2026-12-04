@@ -3,6 +3,60 @@ import type { CacheLogger, CacheTagIndex } from '../types'
 import { PatternMatcher } from './PatternMatcher'
 
 const DEFAULT_KNOWN_KEYS_SHARDS = 16
+const MAX_MEMBERSHIP_ATTEMPTS = 8
+
+// The client supplies the entire key list, including forward sets from its
+// previous read. Compare that snapshot before changing any Redis keys.
+const REPLACE_MEMBERSHIPS = `
+local key = ARGV[1]
+local remove = ARGV[2] == '1'
+local previousCount = tonumber(ARGV[3])
+local reverseKey = KEYS[1]
+local current = redis.call('SMEMBERS', reverseKey)
+if #current ~= previousCount then return 0 end
+local expected = {}
+for i = 1, previousCount do expected[ARGV[i + 3]] = true end
+for i = 1, #current do
+  if not expected[current[i]] then return 0 end
+end
+
+-- Redis scripts do not roll back a failed command. Check the types before
+-- mutating so an accidentally reused prefix does not leave a partial update.
+for i = 2, #KEYS do
+  local reply = redis.pcall('TYPE', KEYS[i])
+  if type(reply) == 'table' and reply.err then
+    if string.find(reply.err, 'ACL', 1, true) or string.find(reply.err, 'NOPERM', 1, true) then return -2 end
+    return redis.error_reply(reply.err)
+  end
+  local kind = type(reply) == 'table' and reply.ok or reply
+  if kind ~= 'none' and kind ~= 'set' then
+    return -1
+  end
+end
+
+local retained = {}
+for i = previousCount + 1, #ARGV - 3 do
+  local tag = ARGV[i + 3]
+  retained[tag] = true
+  redis.call('SADD', KEYS[i + 3], key)
+  redis.call('SADD', reverseKey, tag)
+end
+for i = 1, previousCount do
+  local tag = ARGV[i + 3]
+  if not retained[tag] then
+    redis.call('SREM', KEYS[i + 3], key)
+    redis.call('SREM', reverseKey, tag)
+  end
+end
+
+if remove then
+  redis.call('SREM', KEYS[2], key)
+  if KEYS[2] ~= KEYS[3] then redis.call('SREM', KEYS[3], key) end
+else
+  redis.call('SADD', KEYS[2], key)
+end
+return 1
+`
 
 interface RedisTagIndexOptions {
   /** Redis client used for tag and known-key sets. */
@@ -48,47 +102,90 @@ export class RedisTagIndex implements CacheTagIndex {
    * Replaces the tags associated with a key and records the key as known.
    */
   async track(key: string, tags: string[]): Promise<void> {
-    const keyTagsKey = this.keyTagsKey(key)
-    const existingTags = await this.client.smembers(keyTagsKey)
-    const pipeline = this.client.pipeline()
-
-    pipeline.sadd(this.knownKeysKeyFor(key), key)
-
-    for (const tag of existingTags) {
-      pipeline.srem(this.tagKeysKey(tag), key)
-    }
-
-    pipeline.del(keyTagsKey)
-
-    if (tags.length > 0) {
-      pipeline.sadd(keyTagsKey, ...tags)
-      for (const tag of new Set(tags)) {
-        pipeline.sadd(this.tagKeysKey(tag), key)
-      }
-    }
-
-    await pipeline.exec()
+    await this.replaceMemberships(key, [...new Set(tags)], false)
   }
 
   /**
    * Removes a key from all tag mappings and known-key tracking.
    */
   async remove(key: string): Promise<void> {
-    const keyTagsKey = this.keyTagsKey(key)
-    const existingTags = await this.client.smembers(keyTagsKey)
+    await this.replaceMemberships(key, [], true)
+  }
+
+  private async replaceMemberships(key: string, tags: string[], remove: boolean): Promise<void> {
+    const reverseKey = this.keyTagsKey(key)
+    const knownKey = this.knownKeysKeyFor(key)
+    const legacyKey = remove ? this.legacyKnownKeysKey() : knownKey
+
+    for (let attempt = 0; attempt < MAX_MEMBERSHIP_ATTEMPTS; attempt++) {
+      const previousTags = await this.client.smembers(reverseKey)
+      const keys = [reverseKey, knownKey, legacyKey, ...[...previousTags, ...tags].map((tag) => this.tagKeysKey(tag))]
+      let committed: unknown
+      try {
+        committed = await this.client.eval(
+          REPLACE_MEMBERSHIPS,
+          keys.length,
+          ...keys,
+          key,
+          remove ? '1' : '0',
+          previousTags.length,
+          ...previousTags,
+          ...tags
+        )
+      } catch (error) {
+        if (!isEvalUnavailable(error)) throw error
+        // The server rejected EVAL before running it. An ambiguous failure
+        // (e.g. a timeout) must not repeat a possibly committed mutation.
+        await this.replaceLegacyMemberships(key, previousTags, tags, remove)
+        return
+      }
+
+      // stringNumbers clients represent integer replies as strings.
+      if (committed === 1 || committed === '1') return
+      if (committed === -1 || committed === '-1') {
+        throw new Error('WRONGTYPE RedisTagIndex requires set keys.')
+      }
+      if (committed === -2 || committed === '-2') {
+        // The TYPE ACL was denied during read-only script preflight.
+        await this.replaceLegacyMemberships(key, previousTags, tags, remove)
+        return
+      }
+    }
+
+    throw new Error('RedisTagIndex membership changed repeatedly during update.')
+  }
+
+  private async replaceLegacyMemberships(
+    key: string,
+    previousTags: string[],
+    tags: string[],
+    remove: boolean
+  ): Promise<void> {
+    const reverseKey = this.keyTagsKey(key)
+    const knownKey = this.knownKeysKeyFor(key)
+    const next = new Set(tags)
+    // With scripts disabled we cannot prevent interleaved retags, but never
+    // temporarily remove a key from a tag that the same operation retains.
     const pipeline = this.client.pipeline()
-
-    pipeline.srem(this.knownKeysKeyFor(key), key)
-    if (this.knownKeysShards > 1) {
-      pipeline.srem(this.legacyKnownKeysKey(), key)
+    for (const tag of tags) {
+      pipeline.sadd(this.tagKeysKey(tag), key)
+      pipeline.sadd(reverseKey, tag)
     }
-    pipeline.del(keyTagsKey)
-
-    for (const tag of existingTags) {
+    for (const tag of previousTags) {
+      if (next.has(tag)) continue
       pipeline.srem(this.tagKeysKey(tag), key)
+      pipeline.srem(reverseKey, tag)
     }
-
-    await pipeline.exec()
+    if (remove) {
+      pipeline.srem(knownKey, key)
+      if (this.knownKeysShards > 1) pipeline.srem(this.legacyKnownKeysKey(), key)
+    } else {
+      pipeline.sadd(knownKey, key)
+    }
+    const replies = await pipeline.exec()
+    for (const [error] of replies ?? []) {
+      if (error) throw error
+    }
   }
 
   /**
@@ -336,6 +433,14 @@ export class RedisTagIndex implements CacheTagIndex {
   private tagKeysKey(tag: string): string {
     return `${this.prefix}:tag:${encodeURIComponent(tag)}`
   }
+}
+
+function isEvalUnavailable(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    error.name === 'ReplyError' &&
+    (/^NOPERM .*['"]eval['"] command/i.test(error.message) || /^ERR unknown command ['"]eval['"]/i.test(error.message))
+  )
 }
 
 function normalizeKnownKeysShards(value: number | undefined): number {
