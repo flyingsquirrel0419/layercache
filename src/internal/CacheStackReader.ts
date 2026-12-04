@@ -115,6 +115,7 @@ interface CacheStackReaderOptions {
   withTimeout: <T>(promise: Promise<T>, timeoutMs: number, createError: () => Error) => Promise<T>
   isDisconnecting: () => boolean
   isGracefulDegradationEnabled: () => boolean
+  retryOriginOnSingleFlightError: boolean
   scheduleBackgroundRefreshDispatch: <T>(
     key: string,
     fetcher: CacheFetcher<T>,
@@ -428,6 +429,7 @@ export class CacheStackReader {
 
       let workerFailed = false
       let workerError: unknown
+      let originRejection: { error: unknown } | undefined
       let releaseFailedAfterWorker = false
       const { evictionBaseline, ...publicFetcherMetadata } = fetcherContext
       const populate: SingleFlightWorker<T> = async (lease) => {
@@ -440,7 +442,10 @@ export class CacheStackReader {
             keyEpoch,
             { ...publicFetcherMetadata, signal },
             lease,
-            evictionBaseline
+            evictionBaseline,
+            (error) => {
+              originRejection = { error }
+            }
           )
         } catch (error) {
           workerFailed = true
@@ -492,6 +497,9 @@ export class CacheStackReader {
             signal.aborted ||
             error instanceof CacheFailureBackoffError ||
             error instanceof EvictingFetcherError ||
+            (!this.options.retryOriginOnSingleFlightError &&
+              originRejection !== undefined &&
+              Object.is(error, originRejection.error)) ||
             ((backoffDuration !== undefined || releaseFailedAfterWorker) &&
               workerFailed &&
               Object.is(error, workerError)) ||
@@ -617,7 +625,8 @@ export class CacheStackReader {
     expectedKeyEpoch: number,
     fetcherContext: CacheFetcherContext<T>,
     lease?: CacheSingleFlightLease,
-    evictionBaseline?: { stored: unknown }
+    evictionBaseline?: { stored: unknown },
+    onOriginRejection?: (error: unknown) => void
   ): Promise<T | undefined> {
     const { signal } = fetcherContext
     signal.throwIfAborted()
@@ -658,6 +667,7 @@ export class CacheStackReader {
           return await fetcher(fetcherContext)
         } catch (error) {
           fetcherFailed = true
+          onOriginRejection?.(error)
           throw error
         }
       })

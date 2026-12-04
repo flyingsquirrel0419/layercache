@@ -718,7 +718,7 @@ class MyCustomLayer implements CacheLayer {
 | `refreshAhead` | `number \| LayerTtlMap` | - | Global refresh-ahead threshold (milliseconds) |
 | `adaptiveTtl` | `boolean \| AdaptiveTtlOptions` | - | Auto-ramp TTLs for hot keys |
 | `circuitBreaker` | `CircuitBreakerOptions` | - | Per-fetcher failure tracking |
-| `gracefulDegradation` | `boolean \| { retryAfterMs: number }` | - | Skip failed layers temporarily |
+| `gracefulDegradation` | `boolean \| CacheDegradationOptions` | - | Skip failed layers temporarily and configure single-flight fallback |
 | `writePolicy` | `'strict' \| 'best-effort'` | `'strict'` | Write failure behavior |
 | `writeStrategy` | `'write-through' \| 'write-behind'` | `'write-through'` | Write batching strategy |
 | `writeBehind` | `WriteBehindOptions` | - | Batch size, flush interval, max queue |
@@ -985,6 +985,12 @@ new CacheStack([...], {
 })
 ```
 
+With distributed single-flight, graceful degradation preserves the legacy unlocked
+retry when the origin rejects. Set `gracefulDegradation: { retryOriginOnSingleFlightError: false }`
+to skip that retry when the coordinator propagates the original origin rejection.
+This does not disable fallback when Redis fails to acquire a lock, or change existing
+failure backoff and stale-value handling.
+
 ### Circuit Breaker
 
 ```ts
@@ -1163,6 +1169,53 @@ const tagIndex = new RedisTagIndex({
 
 new CacheStack([...], { tagIndex })
 ```
+
+RedisTagIndex updates the forward and reverse membership sets atomically
+on its standalone or Sentinel-backed Redis server when the client may run
+`EVAL` and its `TYPE`, `SMEMBERS`, `SADD`, and `SREM` commands.
+Clients explicitly denied `EVAL` or its read-only `TYPE` preflight use a
+non-atomic update that preserves unchanged memberships. Older clients also
+lack the concurrent-retag guarantee; upgrade all writers sharing the index.
+No index key migration is required.
+
+The cache value and tag membership are separate operations: an invalidation
+that overlaps a tagged write can still miss a value whose tags have not been
+registered yet. For a write-through operation, awaiting successful tag
+registration before invalidating avoids this particular window. Deferred writes
+and competing processes require separate coordination. Use an external
+serialization policy if invalidation must exclude overlapping writers.
+
+#### Prune Expired Redis Tag Members
+
+Opt in only when a **single RedisLayer is the authoritative value store** and the index uses the **same ioredis client instance** as the layer (standalone Redis or Sentinel primary). Specify an explicit, nonempty index prefix and the exact nonempty prefix configured on the RedisLayer. Use disjoint prefixes. CacheStack rejects multiple layers or a mismatched client or value prefix:
+
+```ts
+import { CacheStack, RedisLayer, RedisTagIndex } from 'layercache'
+
+const values = new RedisLayer({ client: redis, prefix: 'myapp:values:', ttl: 60_000 })
+const tagIndex = new RedisTagIndex({
+  client: redis,
+  prefix: 'myapp:tags',
+  authoritativeValuePrefix: 'myapp:values:'
+})
+const cache = new CacheStack([values], { tagIndex })
+```
+
+Tag, prefix and pattern lookup prune encountered missing values before counting matching keys. Lookup pipelines existence probes by scan page. For each missing result, Redis rechecks existence atomically with index removal, so a payload recreated before removal is preserved. Actual Redis retention governs this check: stale values, sliding extensions and keys with no TTL remain indexed while the payload exists. The Redis client needs access to the data and index prefixes and the EVAL and set commands. Contended members that cannot be safely classified are left alone; a sweep is not a consistent snapshot.
+
+Read-driven pruning does not visit cold shards. For those, schedule one page per maintenance tick and pass the returned cursor to the next tick until it is null. The default argument starts a new pass; Redis SCAN COUNT is a hint and the number scanned can vary. Changing the configured shard count invalidates saved cursors.
+
+```ts
+let cursor: string | null = null
+
+async function pruneTagIndexPage() {
+  const page = await tagIndex.pruneMissingKeys(cursor ?? undefined)
+  cursor = page.cursor
+  return page // { cursor, scanned, missing }
+}
+```
+
+Do not use this mode if values can survive independently in Memory, Disk, Cluster, another Redis database or a different client key-prefix namespace. All writers must use compatible payload-first tag tracking with the same data location; this mode does not support writers that reserve a tag before writing the corresponding payload. A Redis miss in those topologies does not prove an entry is gone. Without the opt-in, lookup and storage layout stay unchanged; no migration or Redis 8 requirement is introduced.
 
 ---
 

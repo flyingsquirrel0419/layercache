@@ -188,6 +188,44 @@ describe('RedisSingleFlightCoordinator', () => {
     }
   })
 
+  it('returns the origin error without retrying when configured', async () => {
+    const evaluate = vi.fn().mockResolvedValueOnce('OK').mockResolvedValueOnce(1)
+    const coordinator = new RedisSingleFlightCoordinator({ client: { eval: evaluate } as unknown as Redis })
+    const cache = new CacheStack([new MemoryLayer()], {
+      gracefulDegradation: { retryOriginOnSingleFlightError: false },
+      singleFlightCoordinator: coordinator
+    })
+    const originError = new Error('Origin unavailable')
+    const fetcher = vi.fn().mockRejectedValueOnce(originError).mockResolvedValueOnce('must not retry')
+
+    try {
+      await expect(cache.get('user:1', fetcher)).rejects.toBe(originError)
+      expect(fetcher).toHaveBeenCalledOnce()
+      expect(evaluate).toHaveBeenCalledTimes(2)
+      expect(cache.getMetrics().degradedOperations).toBe(0)
+    } finally {
+      await cache.disconnect()
+    }
+  })
+
+  it('still falls back when the coordinator fails to acquire a lock', async () => {
+    const evaluate = vi.fn().mockRejectedValueOnce(new Error('Redis unavailable'))
+    const coordinator = new RedisSingleFlightCoordinator({ client: { eval: evaluate } as unknown as Redis })
+    const cache = new CacheStack([new MemoryLayer()], {
+      gracefulDegradation: { retryOriginOnSingleFlightError: false },
+      singleFlightCoordinator: coordinator
+    })
+    const fetcher = vi.fn().mockResolvedValue('fallback result')
+
+    try {
+      await expect(cache.get('user:1', fetcher)).resolves.toBe('fallback result')
+      expect(fetcher).toHaveBeenCalledOnce()
+      expect(cache.getMetrics().degradedOperations).toBe(1)
+    } finally {
+      await cache.disconnect()
+    }
+  })
+
   it('aborts the worker before an unrenewed lease can expire', async () => {
     vi.useFakeTimers()
     try {
