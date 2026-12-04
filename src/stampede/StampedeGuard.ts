@@ -101,15 +101,20 @@ export class StampedeGuard {
   }
 
   private waitForEntry<T>(key: string, entry: InFlightEntry<T>, waiterSignal?: AbortSignal): Promise<T> {
-    const promise = this.entryTimeoutMs
-      ? this.withTimeout(key, entry, entry.promise, this.entryTimeoutMs)
-      : entry.promise
-    if (!waiterSignal) return promise
+    const timeoutMs = this.entryTimeoutMs
+    if (!timeoutMs && !waiterSignal) return entry.promise
 
     return new Promise<T>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const cleanup = () => {
+        if (timer !== undefined) clearTimeout(timer)
+        waiterSignal?.removeEventListener('abort', onAbort)
+      }
       const onAbort = () => {
+        if (!waiterSignal) return
         if (entry.references > 1) {
-          // A background refresh can stop waiting without cancelling a joined foreground read.
+          // The departing refresh must not detach work a foreground reader still needs.
+          cleanup()
           reject(waiterSignal.reason)
         } else {
           // Keep a lone background refresh tracked until its task observes cancellation/settles.
@@ -118,39 +123,25 @@ export class StampedeGuard {
           entry.cancel?.(waiterSignal.reason)
         }
       }
-      waiterSignal.addEventListener('abort', onAbort, { once: true })
-      const cleanup = () => waiterSignal.removeEventListener('abort', onAbort)
-      promise.then(
+      if (timeoutMs) {
+        timer = setTimeout(() => {
+          cleanup()
+          entry.timeoutError ??= new Error(
+            `StampedeGuard: task for key "${key.slice(0, 64)}${key.length > 64 ? '...' : ''}" timed out after ${timeoutMs}ms.`
+          )
+          // Existing waiters keep their own deadline; new callers must not join this task.
+          this.detachTimedOutEntry(key, entry)
+          reject(entry.timeoutError)
+        }, timeoutMs)
+      }
+      waiterSignal?.addEventListener('abort', onAbort, { once: true })
+      entry.promise.then(
         (value) => {
           cleanup()
           resolve(value)
         },
         (error: unknown) => {
           cleanup()
-          reject(error)
-        }
-      )
-    })
-  }
-
-  private withTimeout<T>(key: string, entry: InFlightEntry<T>, promise: Promise<T>, timeoutMs: number): Promise<T> {
-    return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        entry.timeoutError ??= new Error(
-          `StampedeGuard: task for key "${key.slice(0, 64)}${key.length > 64 ? '...' : ''}" timed out after ${timeoutMs}ms.`
-        )
-        // Existing waiters keep their own deadline; new callers must not join this task.
-        this.detachTimedOutEntry(key, entry)
-        reject(entry.timeoutError)
-      }, timeoutMs)
-
-      promise.then(
-        (value) => {
-          clearTimeout(timer)
-          resolve(value)
-        },
-        (error: unknown) => {
-          clearTimeout(timer)
           reject(error)
         }
       )
