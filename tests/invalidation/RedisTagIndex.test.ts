@@ -174,6 +174,36 @@ describe('RedisTagIndex', () => {
     }
   )
 
+  it.each([
+    "NOPERM this user has no permissions to run the 'eval' command",
+    "ERR unknown command 'EVAL'",
+    'type-preflight-denied'
+  ])('preserves a retained membership on the compatibility path: %s', async (reason) => {
+    const redis = createTestRedis()
+    const index = new RedisTagIndex({ client: redis, prefix: 'tags:fallback' })
+    await index.track('user:1', ['keep', 'old'])
+    await redis.pexpire('tags:fallback:tag:keep', 60_000)
+    const evaluate = vi.spyOn(redis, 'eval')
+    if (reason === 'type-preflight-denied') {
+      evaluate.mockResolvedValue(-2)
+    } else {
+      evaluate.mockRejectedValue(Object.assign(new Error(reason), { name: 'ReplyError' }))
+    }
+
+    try {
+      await index.track('user:1', ['keep', 'new'])
+      expect(Number(await redis.pttl('tags:fallback:tag:keep'))).toBeGreaterThan(0)
+      await expect(index.keysForTag('old')).resolves.toEqual([])
+      await expect(index.keysForTag('new')).resolves.toEqual(['user:1'])
+      await index.remove('user:1')
+      await expect(index.tagsForKey('user:1')).resolves.toEqual([])
+      await expect(index.keysForTag('keep')).resolves.toEqual([])
+      await expect(index.keysForTag('new')).resolves.toEqual([])
+    } finally {
+      evaluate.mockRestore()
+    }
+  })
+
   it('does not fall back after an ambiguous script failure', async () => {
     const redis = createTestRedis()
     const index = new RedisTagIndex({ client: redis, prefix: 'tags:script-timeout' })
