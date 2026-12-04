@@ -320,6 +320,9 @@ export class CacheStack extends EventEmitter {
       withTimeout: (promise, ms, createError) => this.withTimeout(promise, ms, createError),
       isDisconnecting: () => this.isDisconnecting,
       isGracefulDegradationEnabled: () => this.isGracefulDegradationEnabled(),
+      retryOriginOnSingleFlightError:
+        typeof options.gracefulDegradation !== 'object' ||
+        options.gracefulDegradation?.retryOriginOnSingleFlightError !== false,
       scheduleBackgroundRefreshDispatch: <T>(
         key: string,
         fetcher: CacheFetcher<T>,

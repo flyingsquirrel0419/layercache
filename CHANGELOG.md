@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Allow disabling the legacy unlocked retry of an origin error with `gracefulDegradation.retryOriginOnSingleFlightError: false`, while keeping fallback for coordinator acquisition failures.
+
 ### Fixed
 
 - Run the CLI when invoked through the npm-installed `layercache` binary. `--help` and `-h` print usage without connecting to Redis. (#130)

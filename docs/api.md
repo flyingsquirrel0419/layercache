@@ -777,7 +777,7 @@ class MyCustomLayer implements CacheLayer {
 | `refreshAhead` | `number \| LayerTtlMap` | - | Global refresh-ahead threshold (milliseconds) |
 | `adaptiveTtl` | `boolean \| AdaptiveTtlOptions` | - | Auto-ramp TTLs for hot keys |
 | `circuitBreaker` | `CircuitBreakerOptions` | - | Per-fetcher failure tracking |
-| `gracefulDegradation` | `boolean \| { retryAfterMs: number }` | - | Skip failed layers temporarily |
+| `gracefulDegradation` | `boolean \| CacheDegradationOptions` | - | Skip failed layers temporarily and configure single-flight fallback |
 | `writePolicy` | `'strict' \| 'best-effort'` | `'strict'` | Write failure behavior |
 | `writeStrategy` | `'write-through' \| 'write-behind'` | `'write-through'` | Write batching strategy |
 | `writeBehind` | `WriteBehindOptions` | - | Batch size, flush interval, max queue |
@@ -1042,6 +1042,12 @@ new CacheStack([...], {
   gracefulDegradation: { retryAfterMs: 10_000 }
 })
 ```
+
+With distributed single-flight, graceful degradation preserves the legacy unlocked
+retry when the origin rejects. Set `gracefulDegradation: { retryOriginOnSingleFlightError: false }`
+to skip that retry when the coordinator propagates the original origin rejection.
+This does not disable fallback when Redis fails to acquire a lock, or change existing
+failure backoff and stale-value handling.
 
 ### Circuit Breaker
 
