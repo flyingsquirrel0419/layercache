@@ -334,7 +334,7 @@ describe('RedisTagIndex', () => {
   })
 })
 
-realRedisTest.describe('authoritative Redis index pruning', () => {
+describe('authoritative Redis index pruning', () => {
   it('prunes physically expired membership before the tag invalidation limit counts it', async () => {
     const redis = createTestRedis({ stringNumbers: true })
     const index = new RedisTagIndex({
@@ -437,6 +437,40 @@ realRedisTest.describe('authoritative Redis index pruning', () => {
     expect(execute).toHaveBeenCalledTimes(2)
     await expect(writerIndex.keysForTag('new')).resolves.toEqual([])
     await expect(writerIndex.tagsForKey('expired')).resolves.toEqual([])
+  })
+
+  it('preserves an expired mapping if its reverse tags are still contended after bounded retries', async () => {
+    const redis = createTestRedis()
+    const index = new RedisTagIndex({ client: redis, prefix: 'idx:contended', authoritativeValuePrefix: 'values:' })
+    await index.track('contended', ['warm'])
+    const compare = vi.spyOn(redis, 'eval').mockResolvedValue('-1')
+    try {
+      await expect(index.keysForTag('warm')).resolves.toEqual(['contended'])
+      expect(compare).toHaveBeenCalledTimes(3)
+      await expect(index.tagsForKey('contended')).resolves.toEqual(['warm'])
+    } finally {
+      compare.mockRestore()
+    }
+  })
+
+  it('does not prune a mapping when the payload existence probe fails', async () => {
+    const redis = createTestRedis()
+    const index = new RedisTagIndex({ client: redis, prefix: 'idx:incomplete', authoritativeValuePrefix: 'values:' })
+    await index.track('uncertain', ['warm'])
+    const pipeline = redis.pipeline()
+    const exec = vi.spyOn(pipeline, 'exec')
+    const createPipeline = vi.spyOn(redis, 'pipeline').mockReturnValue(pipeline)
+    try {
+      exec.mockResolvedValueOnce(null)
+      await expect(index.keysForTag('warm')).rejects.toThrow('incomplete value-existence probe')
+      const denied = new Error('EXISTS unavailable')
+      exec.mockResolvedValueOnce([[denied, null]])
+      await expect(index.keysForTag('warm')).rejects.toBe(denied)
+      await expect(index.tagsForKey('uncertain')).resolves.toEqual(['warm'])
+    } finally {
+      createPipeline.mockRestore()
+      exec.mockRestore()
+    }
   })
 
   it('also removes missing prefix and pattern matches including non-ASCII tag mappings', async () => {
