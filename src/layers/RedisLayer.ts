@@ -3,6 +3,7 @@ import { promisify } from 'node:util'
 import { brotliCompress, createBrotliDecompress, createGunzip, gzip } from 'node:zlib'
 import type { Cluster, Redis } from 'ioredis'
 import { type ConditionalCacheDelete, captureConditionalDelete } from '../internal/ConditionalCacheDelete'
+import { MATCH_REDIS_VALUE_LOCATION } from '../internal/RedisTagIndexAuthority'
 import { unwrapStoredValue } from '../internal/StoredValue'
 import { JsonSerializer } from '../serialization/JsonSerializer'
 import type { CacheLayer, CacheLayerEntryMutation, CacheLayerSetManyEntry, CacheSerializer } from '../types'
@@ -463,6 +464,10 @@ export class RedisLayer implements CacheLayer {
       results.push(...(await Promise.all(items.slice(i, i + CLUSTER_BATCH_SIZE).map(run))))
     }
     return results
+  }
+
+  [MATCH_REDIS_VALUE_LOCATION](client: object, prefix: string): boolean {
+    return !this.cluster && this.client === client && this.prefix === prefix
   }
 
   private withPrefix(key: string): string {

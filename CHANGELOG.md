@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Run the CLI when invoked through the npm-installed `layercache` binary. `--help` and `-h` print usage without connecting to Redis. (#130)
 
+- Add opt-in RedisTagIndex cleanup for a single authoritative Redis store: skip and prune missing payloads during lookup, and sweep cold shards page by page. Existing index layouts and default behavior are unchanged. (#140)
+
 ## [6.0.0]
 
 ### Added
