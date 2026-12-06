@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Run the CLI when invoked through the npm-installed `layercache` binary. `--help` and `-h` print usage without connecting to Redis. (#130)
 
+- Let new requests recover after the first caller times out on a stuck fetch. Existing callers keep their own deadlines, and a late result cannot overwrite fresh cache data. (#133, #139)
+- Stop waiting on a timed-out background refresh without cancelling a shared fetch that a foreground request still needs. (#134, #139)
+- Preserve the original fetch error when Redis lock release also fails. Report the release failure separately without retrying the failed fetch outside the lock. (#135, #139)
+
 ## [6.0.0]
 
 ### Added
