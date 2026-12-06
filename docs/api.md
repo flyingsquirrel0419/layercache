@@ -1271,7 +1271,16 @@ const tagIndex = new RedisTagIndex({
 const cache = new CacheStack([values], { tagIndex })
 ```
 
-Tag, prefix and pattern lookup prune encountered missing values before counting matching keys. Lookup pipelines existence probes by scan page. For each missing result, Redis rechecks existence atomically with index removal, so a payload recreated before removal is preserved. Actual Redis retention governs this check: stale values, sliding extensions and keys with no TTL remain indexed while the payload exists. The Redis client needs access to the data and index prefixes and the EVAL and set commands. Contended members that cannot be safely classified are left alone; a sweep is not a consistent snapshot.
+Tag, prefix and pattern lookup prune encountered missing values before counting matching keys. Lookup pipelines existence probes by scan page. For each missing result, Redis rechecks existence atomically with index removal, so a payload recreated before removal is preserved. Actual Redis retention governs this check: stale values, sliding extensions and keys with no TTL remain indexed while the payload exists. Contended members that cannot be safely classified are left alone; a sweep is not a consistent snapshot.
+
+**Redis permissions for pruning.** Allow both the value and index prefixes for the shared Redis account. Redis checks the key arguments to `EVAL` before running the script; read-only key access for the value prefix can be rejected (verified on Redis 7.0). Keep key access limited to the two prefixes rather than granting access to the whole database. In addition to the RedisLayer and regular tag-index permissions, allow:
+
+| Where | Redis commands |
+|---|---|
+| Lookup and sweep | `SSCAN`, `EXISTS`, `SMEMBERS`, `EVAL` |
+| Inside the Lua script | `EXISTS`, `SCARD`, `SISMEMBER`, `SREM`, `DEL` |
+
+Allowing `EVAL` does not grant permission to its commands. Pruning only reads the value key; `SREM` and `DEL` act on index keys. The restricted-permission fallback for tag updates above does not apply to pruning. If the Redis account cannot run these commands, leave `authoritativeValuePrefix` unset.
 
 Read-driven pruning does not visit cold shards. For those, schedule one page per maintenance tick and pass the returned cursor to the next tick until it is null. The default argument starts a new pass; Redis SCAN COUNT is a hint and the number scanned can vary. Changing the configured shard count invalidates saved cursors.
 
