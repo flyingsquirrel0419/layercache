@@ -41,12 +41,18 @@ export class StampedeGuard {
   /**
    * Deduplicates concurrent work for the same key in this process.
    */
-  async execute<T>(key: string, task: () => Promise<T>, cancel?: (reason: Error) => void): Promise<T> {
+  async execute<T>(
+    key: string,
+    task: () => Promise<T>,
+    cancel?: (reason: Error) => void,
+    waiterSignal?: AbortSignal
+  ): Promise<T> {
+    waiterSignal?.throwIfAborted()
     const existing = this.inFlight.get(key) as InFlightEntry<T> | undefined
     if (existing) {
       existing.references += 1
       try {
-        return await this.waitForEntry(key, existing, existing.promise)
+        return await this.waitForEntry(key, existing, waiterSignal)
       } finally {
         this.releaseEntry(key, existing)
       }
@@ -74,7 +80,7 @@ export class StampedeGuard {
     )
 
     try {
-      return await this.waitForEntry(key, entry, entry.promise)
+      return await this.waitForEntry(key, entry, waiterSignal)
     } finally {
       this.releaseEntry(key, entry)
     }
@@ -88,31 +94,54 @@ export class StampedeGuard {
   }
 
   private detachTimedOutEntry(key: string, entry: InFlightEntry): void {
+    if (entry.timedOut || this.inFlight.get(key) !== entry) return
     entry.timedOut = true
     this.inFlight.delete(key)
     this.onEntryTimeout?.(key)
   }
 
-  private waitForEntry<T>(key: string, entry: InFlightEntry<T>, promise: Promise<T>): Promise<T> {
-    return this.entryTimeoutMs ? this.withTimeout(key, entry, promise, this.entryTimeoutMs) : promise
-  }
+  private waitForEntry<T>(key: string, entry: InFlightEntry<T>, waiterSignal?: AbortSignal): Promise<T> {
+    const timeoutMs = this.entryTimeoutMs
+    if (!timeoutMs && !waiterSignal) return entry.promise
 
-  private withTimeout<T>(key: string, entry: InFlightEntry<T>, promise: Promise<T>, timeoutMs: number): Promise<T> {
     return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        entry.timeoutError ??= new Error(
-          `StampedeGuard: task for key "${key.slice(0, 64)}${key.length > 64 ? '...' : ''}" timed out after ${timeoutMs}ms.`
-        )
-        reject(entry.timeoutError)
-      }, timeoutMs)
-
-      promise.then(
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const cleanup = () => {
+        if (timer !== undefined) clearTimeout(timer)
+        waiterSignal?.removeEventListener('abort', onAbort)
+      }
+      const onAbort = () => {
+        if (!waiterSignal) return
+        if (entry.references > 1) {
+          // The departing refresh must not detach work a foreground reader still needs.
+          cleanup()
+          reject(waiterSignal.reason)
+        } else {
+          // Keep a lone background refresh tracked until its task observes cancellation/settles.
+          // New callers must not join work whose controller has already been aborted.
+          if (this.inFlight.get(key) === entry) this.detachTimedOutEntry(key, entry)
+          entry.cancel?.(waiterSignal.reason)
+        }
+      }
+      if (timeoutMs) {
+        timer = setTimeout(() => {
+          cleanup()
+          entry.timeoutError ??= new Error(
+            `StampedeGuard: task for key "${key.slice(0, 64)}${key.length > 64 ? '...' : ''}" timed out after ${timeoutMs}ms.`
+          )
+          // Existing waiters keep their own deadline; new callers must not join this task.
+          this.detachTimedOutEntry(key, entry)
+          reject(entry.timeoutError)
+        }, timeoutMs)
+      }
+      waiterSignal?.addEventListener('abort', onAbort, { once: true })
+      entry.promise.then(
         (value) => {
-          clearTimeout(timer)
+          cleanup()
           resolve(value)
         },
         (error: unknown) => {
-          clearTimeout(timer)
+          cleanup()
           reject(error)
         }
       )
@@ -130,9 +159,7 @@ export class StampedeGuard {
     }
 
     if (entry.timeoutError) {
-      // A later caller gets its own wait window. Do not cancel or detach the
-      // shared fetch while any caller is still waiting for it.
-      if (current === entry) this.detachTimedOutEntry(key, entry)
+      // Detachment allows retries, but only the last waiter can cancel the old task.
       entry.cancel?.(entry.timeoutError)
     }
   }
