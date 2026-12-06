@@ -158,10 +158,13 @@ export class RedisLayer implements CacheLayer {
     this.validateKey(key)
     const redisKey = this.withPrefix(key)
     const payload = await this.runCommand(`get(${this.displayKey(key)})`, () => this.client.getBuffer(redisKey))
+    if (payload === null) return { stored: null }
+    const stored = await this.deserializeOrDelete(key, payload, 'conditional-delete')
+    if (stored === null) return { stored: null }
     return {
-      stored: payload === null ? null : await this.deserializeOrDelete(key, payload, false),
+      stored,
       extend: async (stored, ttl) => {
-        if (payload === null || ttl === undefined || ttl <= 0) return
+        if (ttl === undefined || ttl <= 0) return
         const expiresAt = Date.now() + ttl
         const replacement = await this.encodePayload(this.primarySerializer().serialize(stored))
         const remaining = expiresAt - Date.now()
@@ -522,13 +525,17 @@ export class RedisLayer implements CacheLayer {
     return key.length > 64 ? `${key.slice(0, 64)}...` : key
   }
 
-  private async deserializeOrDelete<T>(key: string, payload: string | Buffer, repair = true): Promise<T | null> {
+  private async deserializeOrDelete<T>(
+    key: string,
+    payload: string | Buffer,
+    repair: boolean | 'conditional-delete' = true
+  ): Promise<T | null> {
     let decodedPayload: string | Buffer
     try {
       decodedPayload = await this.decodePayload(payload)
     } catch {
       if (repair) {
-        await this.deleteCorruptedKey(key)
+        await this.deleteCorruptedKey(key, repair === 'conditional-delete' ? payload : undefined)
       }
       return null
     }
@@ -536,7 +543,7 @@ export class RedisLayer implements CacheLayer {
     for (const serializer of this.serializers) {
       try {
         const value = serializer.deserialize<T>(decodedPayload)
-        if (repair && serializer !== this.primarySerializer()) {
+        if (repair === true && serializer !== this.primarySerializer()) {
           await this.rewriteWithPrimarySerializer(key, value).catch(() => undefined)
         }
         return value
@@ -546,14 +553,19 @@ export class RedisLayer implements CacheLayer {
     }
 
     if (repair) {
-      await this.deleteCorruptedKey(key)
+      await this.deleteCorruptedKey(key, repair === 'conditional-delete' ? payload : undefined)
     }
     return null
   }
 
-  private async deleteCorruptedKey(key: string): Promise<void> {
+  private async deleteCorruptedKey(key: string, expectedPayload?: string | Buffer): Promise<void> {
     try {
-      await this.runCommand(`deleteCorrupted(${this.displayKey(key)})`, () => this.client.del(this.withPrefix(key)))
+      const redisKey = this.withPrefix(key)
+      await this.runCommand(`deleteCorrupted(${this.displayKey(key)})`, () =>
+        expectedPayload === undefined
+          ? this.client.del(redisKey)
+          : this.client.eval(DELETE_IF_UNCHANGED_SCRIPT, 1, redisKey, '1', expectedPayload)
+      )
     } catch (deleteError) {
       // Log but don't throw — the original deserialization failure is the primary issue.
       // The corrupted key will be retried on next access.

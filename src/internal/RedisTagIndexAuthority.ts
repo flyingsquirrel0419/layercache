@@ -1,9 +1,9 @@
 import type { CacheLayer, CacheStackOptions, CacheTagIndex } from '../types'
 
-export const VALIDATE_REDIS_TAG_INDEX_AUTHORITY = Symbol('validateRedisTagIndexAuthority')
-export const MATCH_REDIS_VALUE_LOCATION = Symbol('matchRedisValueLocation')
-export const CLEAN_UP_CACHE_MISS = Symbol('cleanUpCacheMiss')
-export const READ_FOR_SLIDING_TTL = Symbol('readForSlidingTtl')
+export const VALIDATE_REDIS_TAG_INDEX_AUTHORITY = Symbol.for('layercache.validateRedisTagIndexAuthority')
+export const MATCH_REDIS_VALUE_LOCATION = Symbol.for('layercache.matchRedisValueLocation')
+export const CLEAN_UP_CACHE_MISS = Symbol.for('layercache.cleanUpCacheMiss')
+export const READ_FOR_SLIDING_TTL = Symbol.for('layercache.readForSlidingTtl')
 
 export interface SlidingRead {
   stored: unknown | null

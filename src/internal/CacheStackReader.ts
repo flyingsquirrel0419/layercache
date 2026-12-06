@@ -246,6 +246,23 @@ export class CacheStackReader {
     }
   }
 
+  async cleanUpReadMiss(key: string): Promise<void> {
+    if (!this.options.authoritativeRedis) {
+      await cleanUpCacheMiss(this.options.tagIndex, key)
+      return
+    }
+
+    const layer = this.options.layers[0]
+    // The value layer and index share a client. Do not immediately repeat a
+    // failed read against that Redis connection when degradation is active.
+    if (!layer || this.options.shouldSkipLayer(layer)) return
+    try {
+      await cleanUpCacheMiss(this.options.tagIndex, key)
+    } catch (error) {
+      await this.options.handleLayerFailure(layer, 'miss-index-cleanup', error)
+    }
+  }
+
   async readLayerEntry(layer: CacheLayer, key: string): Promise<unknown | null> {
     if (this.options.shouldSkipLayer(layer)) {
       return null
@@ -402,7 +419,7 @@ export class CacheStackReader {
     }
 
     if (!sawRetainableValue) {
-      await cleanUpCacheMiss(this.options.tagIndex, key)
+      await this.cleanUpReadMiss(key)
     }
 
     this.options.logger.debug?.('miss', { key, mode })

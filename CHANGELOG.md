@@ -17,7 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Run the CLI when invoked through the npm-installed `layercache` binary. `--help` and `-h` print usage without connecting to Redis. (#130)
 - Preserve unchanged Redis tag memberships during retags and reconcile concurrent index updates atomically when scripting is allowed. On Redis 7.0, accounts without `TYPE` access now use the non-atomic fallback before any script writes. This does not make cache value writes and tag registration atomic. (#141)
-- Preserve the existing Redis ACL requirements for tag removal: use `DEL` on reverse keys, without requiring `SREM` on those keys for full removal. (#142)
+- Preserve existing scoped Redis permissions for full tag removal and retagging. Reverse keys use `DEL` and, for retags, `SADD`; `SREM` is only needed on forward and known-key sets. (#142)
+- Under graceful degradation, Redis errors during automatic miss cleanup no longer block origin fetches. Explicit lookups still surface errors; pruning checks index key types before changing memberships so malformed entries can be retried. (#142)
+- Enforce Redis pruning topology rules when apps mix the installed ESM and CommonJS builds. Sliding reads conditionally remove corrupt data without deleting a concurrent replacement. (#142)
 - Do not drop a newer tag registration on a cache miss. Authoritative pruning checks for an absent payload atomically; without pruning, a read miss leaves the shared index alone. (#142)
 - In authoritative pruning mode, extend a sliding Redis TTL only when the exact payload read is still present, so an expired or replaced value is not restored without its tags. (#142)
 

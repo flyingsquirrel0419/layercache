@@ -43,22 +43,44 @@ for i = 2, #KEYS do
 end
 
 local retained = {}
-for i = previousCount + 1, #ARGV - 3 do
-  local tag = ARGV[i + 3]
-  retained[tag] = true
-  redis.call('SADD', KEYS[i + 3], key)
-  redis.call('SADD', reverseKey, tag)
-end
-for i = 1, previousCount do
-  local tag = ARGV[i + 3]
-  if not retained[tag] then
-    redis.call('SREM', KEYS[i + 3], key)
-    if not remove then redis.call('SREM', reverseKey, tag) end
+for i = previousCount + 1, #ARGV - 3 do retained[ARGV[i + 3]] = true end
+
+if redis.acl_check_cmd then
+  if not redis.acl_check_cmd('DEL', reverseKey) then
+    return redis.error_reply('NOPERM RedisTagIndex requires DEL on reverse keys.')
+  end
+  for i = previousCount + 1, #ARGV - 3 do
+    if not redis.acl_check_cmd('SADD', KEYS[i + 3], key) or
+       not redis.acl_check_cmd('SADD', reverseKey, ARGV[i + 3]) then
+      return redis.error_reply('NOPERM RedisTagIndex requires SADD on tag sets.')
+    end
+  end
+  for i = 1, previousCount do
+    if not retained[ARGV[i + 3]] and not redis.acl_check_cmd('SREM', KEYS[i + 3], key) then
+      return redis.error_reply('NOPERM RedisTagIndex requires SREM on forward tag sets.')
+    end
+  end
+  if remove then
+    if not redis.acl_check_cmd('SREM', KEYS[2], key) or not redis.acl_check_cmd('SREM', KEYS[3], key) then
+      return redis.error_reply('NOPERM RedisTagIndex requires SREM on known-key sets.')
+    end
+  elseif not redis.acl_check_cmd('SADD', KEYS[2], key) then
+    return redis.error_reply('NOPERM RedisTagIndex requires SADD on known-key sets.')
   end
 end
 
+-- Rebuild reverse tags under the same atomic script. Older scoped ACLs
+-- allow DEL and SADD here but reserve SREM for forward and known sets.
+redis.call('DEL', reverseKey)
+for i = previousCount + 1, #ARGV - 3 do
+  redis.call('SADD', KEYS[i + 3], key)
+  redis.call('SADD', reverseKey, ARGV[i + 3])
+end
+for i = 1, previousCount do
+  if not retained[ARGV[i + 3]] then redis.call('SREM', KEYS[i + 3], key) end
+end
+
 if remove then
-  redis.call('DEL', reverseKey)
   redis.call('SREM', KEYS[2], key)
   if KEYS[2] ~= KEYS[3] then redis.call('SREM', KEYS[3], key) end
 else
@@ -76,6 +98,21 @@ if redis.call('EXISTS', KEYS[1]) > 0 then return 1 end
 if redis.call('SCARD', KEYS[2]) ~= tags then return -1 end
 for i = 1, tags do
   if redis.call('SISMEMBER', KEYS[2], ARGV[i + 2]) == 0 then return -1 end
+end
+-- Redis does not roll back partial scripts. Validate every set and mutation
+-- before removing any membership, so a repaired key remains discoverable.
+for i = 3, #KEYS do
+  local reply = redis.call('TYPE', KEYS[i])
+  local kind = type(reply) == 'table' and reply.ok or reply
+  if kind ~= 'none' and kind ~= 'set' then
+    return -2
+  end
+  if redis.acl_check_cmd and not redis.acl_check_cmd('SREM', KEYS[i], key) then
+    return redis.error_reply('NOPERM RedisTagIndex pruning requires SREM on index sets.')
+  end
+end
+if redis.acl_check_cmd and not redis.acl_check_cmd('DEL', KEYS[2]) then
+  return redis.error_reply('NOPERM RedisTagIndex pruning requires DEL on reverse keys.')
 end
 redis.call('SREM', KEYS[3], key)
 redis.call('SREM', KEYS[4], key)
@@ -250,18 +287,17 @@ export class RedisTagIndex implements CacheTagIndex {
     const pipeline = this.client.pipeline()
     for (const tag of tags) {
       pipeline.sadd(this.tagKeysKey(tag), key)
-      pipeline.sadd(reverseKey, tag)
     }
     for (const tag of previousTags) {
       if (next.has(tag)) continue
       pipeline.srem(this.tagKeysKey(tag), key)
-      if (!remove) pipeline.srem(reverseKey, tag)
     }
+    pipeline.del(reverseKey)
     if (remove) {
-      pipeline.del(reverseKey)
       pipeline.srem(knownKey, key)
       if (this.knownKeysShards > 1) pipeline.srem(this.legacyKnownKeysKey(), key)
     } else {
+      if (tags.length > 0) pipeline.sadd(reverseKey, ...tags)
       pipeline.sadd(knownKey, key)
     }
     const replies = await pipeline.exec()
@@ -485,6 +521,7 @@ export class RedisTagIndex implements CacheTagIndex {
       const result = await this.client.eval(PRUNE_MISSING_KEY, keys.length, ...keys, key, tags.length, ...tags)
       if (result === 1 || result === '1') return true
       if (result === 0 || result === '0') return false
+      if (result === -2 || result === '-2') throw new Error('WRONGTYPE RedisTagIndex requires set keys.')
     }
     // Keep a contended member rather than removing an association we couldn't verify.
     return true

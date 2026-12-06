@@ -381,7 +381,7 @@ await cache.set('user:123', userData)
 
 ### Write-Behind
 
-Do not combine write-behind with [Redis tag pruning](/docs/api#prune-expired-redis-tag-members) (`RedisTagIndex.authoritativeValuePrefix`). Use write-through for pruning, or leave the prefix option unset to keep write-behind without pruning. With pruning enabled, sliding TTL only extends the Redis value actually read; it cannot restore an expired or replaced value.
+Do not combine write-behind with [Redis tag pruning](/docs/api#prune-expired-redis-tag-members) (`RedisTagIndex.authoritativeValuePrefix`). Use write-through for pruning, or leave the prefix option unset to keep write-behind without pruning. With pruning enabled, sliding TTL writes back only when Redis still holds the exact bytes read. With graceful degradation enabled, a failed automatic miss cleanup does not prevent the request from reaching the origin. Explicit lookups and sweeps still report failures.
 
 Queue writes and flush them in batches:
 

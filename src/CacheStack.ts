@@ -43,7 +43,7 @@ import { CircuitBreakerManager } from './internal/CircuitBreakerManager'
 import { FailureBackoff } from './internal/FailureBackoff'
 import { FetchRateLimiter } from './internal/FetchRateLimiter'
 import { MetricsCollector } from './internal/MetricsCollector'
-import { cleanUpCacheMiss, validateRedisTagIndexAuthority } from './internal/RedisTagIndexAuthority'
+import { validateRedisTagIndexAuthority } from './internal/RedisTagIndexAuthority'
 import { isStoredValueEnvelope, resolveStoredValue } from './internal/StoredValue'
 import { TtlResolver } from './internal/TtlResolver'
 import { TagIndex } from './invalidation/TagIndex'
@@ -434,7 +434,7 @@ export class CacheStack extends EventEmitter {
       }
 
       if (!sawRetainableValue) {
-        await cleanUpCacheMiss(this.tagIndex, normalizedKey)
+        await this.reader.cleanUpReadMiss(normalizedKey)
       }
       this.metricsCollector.increment('misses')
       this.logger.debug?.('miss', { key: normalizedKey, mode: 'getEntry' })
@@ -737,7 +737,10 @@ export class CacheStack extends EventEmitter {
         }
 
         const values = layer.getMany
-          ? await layer.getMany(keys)
+          ? await layer.getMany(keys).catch(async (error) => {
+              await this.handleLayerFailure(layer, 'read', error)
+              return keys.map(() => null)
+            })
           : await Promise.all(keys.map((key) => this.reader.readLayerEntry(layer, key)))
 
         for (let offset = 0; offset < values.length; offset += 1) {
@@ -770,7 +773,7 @@ export class CacheStack extends EventEmitter {
 
       if (pending.size > 0) {
         for (const key of pending) {
-          await cleanUpCacheMiss(this.tagIndex, key)
+          await this.reader.cleanUpReadMiss(key)
           this.metricsCollector.increment('misses', indexesByKey.get(key)?.length ?? 1)
         }
       }

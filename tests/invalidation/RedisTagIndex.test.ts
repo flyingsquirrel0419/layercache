@@ -211,6 +211,39 @@ describe('RedisTagIndex', () => {
     }
   )
 
+  realRedisTest.it.each([false, true])('retags with legacy scoped ACLs (Lua enabled: %s)', async (useLua) => {
+    const redis = createTestRedis()
+    const prefix = 'retag:acl'
+    const username = 'retag-test-scoped'
+    const unrestricted = new RedisTagIndex({ client: redis, prefix })
+    await unrestricted.track('k', ['keep', 'old'])
+    await redis.pexpire(`${prefix}:tag:keep`, 60_000)
+    await redis.acl(
+      'SETUSER',
+      username,
+      'reset',
+      'on',
+      '>local-test-password',
+      '+select',
+      `(+smembers +del +sadd ~${prefix}:key:*)`,
+      `(+srem +sadd ~${prefix}:tag:* ~${prefix}:keys ~${prefix}:keys:*)`,
+      ...(useLua ? [`(+eval +type ~${prefix}:*)`] : [])
+    )
+    const client = redis.duplicate({ username, password: 'local-test-password', enableReadyCheck: false })
+    try {
+      const index = new RedisTagIndex({ client, prefix })
+      await index.track('k', ['keep', 'new'])
+      await expect(unrestricted.tagsForKey('k')).resolves.toEqual(expect.arrayContaining(['keep', 'new']))
+      expect(await unrestricted.tagsForKey('k')).toHaveLength(2)
+      expect(await redis.pttl(`${prefix}:tag:keep`)).toBeGreaterThan(0)
+      await expect(unrestricted.keysForTag('old')).resolves.toEqual([])
+      await expect(unrestricted.keysForTag('new')).resolves.toEqual(['k'])
+    } finally {
+      client.disconnect()
+      await redis.acl('DELUSER', username)
+    }
+  })
+
   it.each([
     "NOPERM this user has no permissions to run the 'eval' command",
     "ERR unknown command 'EVAL'",
@@ -527,6 +560,28 @@ describe('authoritative Redis index pruning', () => {
     }
   })
 
+  it('does not drop discoverability if a wrongly typed index key prevents pruning', async () => {
+    const redis = createTestRedis()
+    const prefix = 'typed:index'
+    const index = new RedisTagIndex({
+      client: redis,
+      prefix,
+      authoritativeValuePrefix: 'typed:values:',
+      knownKeysShards: 1
+    })
+    await index.track('k', ['broken'])
+    await redis.set(`${prefix}:tag:broken`, 'not a set')
+    await expect(index.pruneMissingKeys()).rejects.toThrow(/WRONGTYPE/)
+    await expect(redis.smembers(`${prefix}:keys`)).resolves.toEqual(['k'])
+    await expect(index.tagsForKey('k')).resolves.toEqual(['broken'])
+
+    await redis.del(`${prefix}:tag:broken`)
+    await redis.sadd(`${prefix}:tag:broken`, 'k')
+    await expect(index.pruneMissingKeys()).resolves.toMatchObject({ scanned: 1, missing: 1 })
+    await expect(redis.smembers(`${prefix}:keys`)).resolves.toEqual([])
+    await expect(index.tagsForKey('k')).resolves.toEqual([])
+  })
+
   it('also removes missing prefix and pattern matches including non-ASCII tag mappings', async () => {
     const redis = createTestRedis()
     const index = new RedisTagIndex({ client: redis, prefix: 'idx', authoritativeValuePrefix: 'values:' })
@@ -649,6 +704,115 @@ describe('Redis miss cleanup and sliding TTL', () => {
     await expect(index.tagsForKey('k')).resolves.toEqual(['new-tag'])
     await writer.invalidateByTag('new-tag')
     await expect(writerLayer.get('k')).resolves.toBeNull()
+  })
+
+  it.each(['get', 'getEntry', 'mget'] as const)(
+    'degrades an authoritative cleanup failure instead of failing %s',
+    async (method) => {
+      const redis = createTestRedis()
+      const index = new RedisTagIndex({ client: redis, prefix: 'fail:index', authoritativeValuePrefix: 'fail:values:' })
+      const layer = new RedisLayer({ client: redis, prefix: 'fail:values:' })
+      const cache = new CacheStack([layer], { tagIndex: index, gracefulDegradation: true })
+      const error = new Error('Redis command timed out')
+      const emitted = vi.fn()
+      cache.on('error', emitted)
+      await index.track('k', ['tag'])
+      vi.spyOn(redis, 'eval').mockRejectedValue(error)
+
+      const origin = vi.fn().mockResolvedValue('origin')
+      if (method === 'get') {
+        await expect(cache.get('k', origin)).resolves.toBe('origin')
+        expect(origin).toHaveBeenCalledTimes(1)
+      } else if (method === 'getEntry') {
+        await expect(cache.getEntry('k')).resolves.toBeNull()
+      } else {
+        await expect(cache.mget([{ key: 'k' }, { key: 'also-missing' }])).resolves.toEqual([undefined, undefined])
+      }
+
+      expect(emitted).toHaveBeenCalledWith(expect.objectContaining({ operation: 'miss-index-cleanup' }))
+      await expect(index.tagsForKey('k')).resolves.toEqual(['tag'])
+      await expect(index.keysForTag('tag')).rejects.toBe(error)
+    }
+  )
+
+  it('avoids calling the index again after a shared Redis read has failed', async () => {
+    const redis = createTestRedis()
+    const index = new RedisTagIndex({ client: redis, prefix: 'down:index', authoritativeValuePrefix: 'down:values:' })
+    const layer = new RedisLayer({ client: redis, prefix: 'down:values:' })
+    const cache = new CacheStack([layer], { tagIndex: index, gracefulDegradation: true })
+    const evaluate = vi.spyOn(redis, 'eval').mockRejectedValue(new Error('Redis is down'))
+    vi.spyOn(layer, 'getEntry').mockRejectedValue(new Error('Redis is down'))
+
+    const origin = vi.fn().mockResolvedValue('origin')
+    await expect(cache.get('k', origin)).resolves.toBe('origin')
+    expect(origin).toHaveBeenCalledTimes(1)
+    expect(evaluate).not.toHaveBeenCalled()
+  })
+
+  it('returns batch misses without index cleanup when a Redis bulk read fails', async () => {
+    const redis = createTestRedis()
+    const index = new RedisTagIndex({ client: redis, prefix: 'down:index', authoritativeValuePrefix: 'down:values:' })
+    const layer = new RedisLayer({ client: redis, prefix: 'down:values:' })
+    const cache = new CacheStack([layer], { tagIndex: index, gracefulDegradation: true })
+    const evaluate = vi.spyOn(redis, 'eval').mockRejectedValue(new Error('Redis is down'))
+    vi.spyOn(layer, 'getMany').mockRejectedValue(new Error('Redis is down'))
+    await expect(cache.mget([{ key: 'one' }, { key: 'two' }])).resolves.toEqual([undefined, undefined])
+    expect(evaluate).not.toHaveBeenCalled()
+  })
+
+  it('surfaces cleanup failures when graceful degradation is not enabled', async () => {
+    const redis = createTestRedis()
+    const index = new RedisTagIndex({
+      client: redis,
+      prefix: 'strict:index',
+      authoritativeValuePrefix: 'strict:values:'
+    })
+    const layer = new RedisLayer({ client: redis, prefix: 'strict:values:' })
+    const cache = new CacheStack([layer], { tagIndex: index })
+    const error = new Error('Redis command timed out')
+    vi.spyOn(redis, 'eval').mockRejectedValue(error)
+    await expect(cache.getEntry('k')).rejects.toBe(error)
+  })
+
+  realRedisTest.it.each([false, true])(
+    'repairs corrupt sliding payloads without deleting a replacement (replacement: %s)',
+    async (replace) => {
+      const redis = createTestRedis()
+      const layer = new RedisLayer({ client: redis, prefix: 'repair:values:' })
+      const index = new RedisTagIndex({
+        client: redis,
+        prefix: 'repair:index',
+        authoritativeValuePrefix: 'repair:values:'
+      })
+      const cache = new CacheStack([layer], { tagIndex: index })
+      await redis.set('repair:values:k', '{')
+      await index.track('k', ['tag'])
+      if (replace) {
+        const original = redis.eval.bind(redis)
+        vi.spyOn(redis, 'eval').mockImplementationOnce(async (...args) => {
+          await layer.set('k', 'replacement')
+          return original(...args)
+        })
+      }
+      await expect(cache.get('k', undefined, { slidingTtl: true })).resolves.toBeUndefined()
+      await expect(layer.has('k')).resolves.toBe(replace)
+      await expect(index.tagsForKey('k')).resolves.toEqual(replace ? ['tag'] : [])
+      if (replace) await expect(layer.get('k')).resolves.toBe('replacement')
+    }
+  )
+
+  it('does not mistake valid serialized null for a corrupt payload on a sliding read', async () => {
+    const redis = createTestRedis()
+    const layer = new RedisLayer({ client: redis, prefix: 'repair:values:' })
+    const index = new RedisTagIndex({
+      client: redis,
+      prefix: 'repair:index',
+      authoritativeValuePrefix: 'repair:values:'
+    })
+    const cache = new CacheStack([layer], { tagIndex: index })
+    await redis.set('repair:values:k', 'null')
+    await expect(cache.get('k', undefined, { slidingTtl: true })).resolves.toBeUndefined()
+    await expect(redis.get('repair:values:k')).resolves.toBe('null')
   })
 
   it('cleans up a miss only if the authoritative value is still missing', async () => {

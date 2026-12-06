@@ -1176,10 +1176,10 @@ RedisTagIndex updates the forward and reverse membership sets atomically
 on its standalone or Sentinel-backed Redis server when the client may run
 `EVAL` and its `TYPE`, `SMEMBERS`, `SADD`, `SREM`, and `DEL` commands.
 Clients explicitly denied `EVAL` or its read-only `TYPE` preflight use a
-non-atomic update that preserves unchanged memberships. Full removal uses
-`DEL` on the reverse key and `SREM` on forward and known-key sets; retagging
-may still require `SREM` on the reverse key. Older clients lack the
-concurrent-retag guarantee; upgrade all writers sharing the index. No index
+non-atomic update that preserves unchanged forward memberships. Full removal
+and retagging use `DEL` on the reverse key; retagging rebuilds it with
+`SADD`, so neither needs `SREM` on reverse keys. Only the script reconciles
+concurrent retags atomically. Upgrade all writers sharing the index; no index
 key migration is required.
 
 Without authoritative pruning, a cache read miss leaves Redis index metadata
@@ -1218,17 +1218,19 @@ Tag, prefix and pattern lookups exclude members successfully pruned before count
 
 A contended member whose tags cannot be verified after retries stays indexed and counts toward `invalidationMaxKeys`. If it takes the result over the limit, invalidation fails before deleting any matching value. A sweep is not a consistent snapshot.
 
-With `slidingTtl`, Redis extends the original hit only if its stored payload is still unchanged. If the value expired, was deleted or changed while the read was in progress, the hit can still be returned, but the old value is not written back.
+With `slidingTtl`, Redis compares the exact bytes read, not the identity of the key or its previous TTL. If the value is absent or has different bytes at extension time, the hit can still be returned, but no write-back occurs. A key restored with identical bytes can still receive the extension. Sliding reads remove an undecodable payload only when those same bytes are still present.
+
+With `gracefulDegradation`, a Redis error during automatic miss cleanup is reported without blocking the read or its origin fetch. Explicit tag lookups and sweeps still surface failures; an index entry that cannot be classified is not treated as missing.
 
 **Redis permissions for pruning.** Allow both the value and index prefixes for the shared Redis account. Redis checks the key arguments to `EVAL` before running the script; read-only key access for the value prefix can be rejected (verified on Redis 7.0). Keep key access limited to the two prefixes rather than granting access to the whole database. In addition to the RedisLayer and regular tag-index permissions, allow:
 
 | Where | Redis commands |
 |---|---|
 | Lookup and sweep | `SSCAN`, `EXISTS`, `SMEMBERS`, `EVAL` |
-| Inside the pruning script | `EXISTS`, `SCARD`, `SISMEMBER`, `SREM`, `DEL` |
-| Inside the sliding TTL script (only when used) | `GET`, `SET` on the value prefix |
+| Inside the pruning script | `EXISTS`, `SCARD`, `SISMEMBER`, `TYPE`, `SREM`, `DEL` |
+| Inside the sliding TTL and corrupt-value cleanup scripts (only when used) | `GET`, `SET`, `DEL` on the value prefix |
 
-Allowing `EVAL` does not grant permission to its commands. Pruning only reads the value key; `SREM` and `DEL` act on index keys. The restricted-permission fallback for tag updates does not apply to pruning or conditional sliding TTL. If the Redis account cannot run these commands, leave `authoritativeValuePrefix` unset.
+Allowing `EVAL` does not grant permission to its commands. The pruning script only reads the value key; its `SREM` and `DEL` act on index keys. It checks the set types and, when available, Redis command permissions before mutating any index keys. The restricted-permission fallback for tag updates does not apply to pruning or conditional sliding TTL. If the Redis account cannot run these commands, leave `authoritativeValuePrefix` unset.
 
 Read-driven pruning does not visit cold shards. For those, schedule one page per maintenance tick and pass the returned cursor to the next tick until it is null. The default argument starts a new pass; Redis SCAN COUNT is a hint and the number scanned can vary. Changing the configured shard count invalidates saved cursors.
 
