@@ -1,10 +1,12 @@
-import type { CacheLayer, CacheTagIndex } from '../types'
+import type { CacheLayer, CacheStackOptions, CacheTagIndex } from '../types'
 
 export const VALIDATE_REDIS_TAG_INDEX_AUTHORITY = Symbol('validateRedisTagIndexAuthority')
 export const MATCH_REDIS_VALUE_LOCATION = Symbol('matchRedisValueLocation')
 
+type WriteStrategy = CacheStackOptions['writeStrategy']
+
 type AuthorityCheckedIndex = CacheTagIndex & {
-  [VALIDATE_REDIS_TAG_INDEX_AUTHORITY]?(layers: readonly CacheLayer[]): void
+  [VALIDATE_REDIS_TAG_INDEX_AUTHORITY]?(layers: readonly CacheLayer[], writeStrategy: WriteStrategy): void
 }
 
 type KnownRedisLayer = CacheLayer & {
@@ -13,9 +15,10 @@ type KnownRedisLayer = CacheLayer & {
 
 export function validateRedisTagIndexAuthority(
   index: AuthorityCheckedIndex | undefined,
-  layers: readonly CacheLayer[]
+  layers: readonly CacheLayer[],
+  writeStrategy: WriteStrategy
 ) {
-  index?.[VALIDATE_REDIS_TAG_INDEX_AUTHORITY]?.(layers)
+  index?.[VALIDATE_REDIS_TAG_INDEX_AUTHORITY]?.(layers, writeStrategy)
 }
 
 export function matchesRedisValueLocation(layer: KnownRedisLayer, client: object, prefix: string): boolean {

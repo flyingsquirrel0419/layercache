@@ -526,3 +526,21 @@ it('rejects a non-authoritative cache topology before enabling pruning', () => {
     expect(() => new CacheStack(layers, { tagIndex: index })).toThrow('single RedisLayer with the same client')
   }
 })
+
+it('rejects write-behind when Redis tag pruning is enabled', () => {
+  const client = createTestRedis()
+  const values = new RedisLayer({ client, prefix: 'v:' })
+  const index = new RedisTagIndex({ client, prefix: 'idx', authoritativeValuePrefix: 'v:' })
+
+  expect(() => new CacheStack([values], { tagIndex: index, writeStrategy: 'write-behind' })).toThrow(
+    'RedisTagIndex authoritative pruning does not support writeStrategy "write-behind".'
+  )
+})
+
+it('allows write-behind with a Redis tag index that does not prune missing values', async () => {
+  const client = createTestRedis()
+  const values = new RedisLayer({ client, prefix: 'v:' })
+  const index = new RedisTagIndex({ client, prefix: 'idx' })
+  const stack = new CacheStack([values], { tagIndex: index, writeStrategy: 'write-behind' })
+  await stack.disconnect()
+})

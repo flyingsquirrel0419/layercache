@@ -192,7 +192,7 @@ export class CacheStack extends EventEmitter {
     }
 
     this.validateConfiguration()
-    validateRedisTagIndexAuthority(options.tagIndex, layers)
+    validateRedisTagIndexAuthority(options.tagIndex, layers, options.writeStrategy)
 
     const maxProfileEntries = options.maxProfileEntries ?? DEFAULT_MAX_PROFILE_ENTRIES
     this.maintenance = new CacheStackMaintenance(options.writeCoordination)

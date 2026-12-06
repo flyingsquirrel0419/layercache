@@ -381,6 +381,8 @@ await cache.set('user:123', userData)
 
 ### Write-Behind
 
+Do not combine write-behind with [Redis tag pruning](/docs/api#prune-expired-redis-tag-members) (`RedisTagIndex.authoritativeValuePrefix`). Use write-through for pruning, or leave the prefix option unset to keep write-behind without pruning.
+
 Queue writes and flush them in batches:
 
 ```ts

@@ -321,6 +321,8 @@ For multi-instance deployments, use distributed invalidation to keep memory cach
 
 ### Redis Tag Index
 
+[Redis tag pruning](/docs/api#prune-expired-redis-tag-members) is optional and requires a single RedisLayer using write-through. Keep it off when using write-behind.
+
 Share tag state across all servers using Redis:
 
 ```ts

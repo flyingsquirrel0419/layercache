@@ -1252,7 +1252,11 @@ serialization policy if invalidation must exclude overlapping writers.
 
 #### Prune Expired Redis Tag Members
 
-Opt in only when a **single RedisLayer is the authoritative value store** and the index uses the **same ioredis client instance** as the layer (standalone Redis or Sentinel primary). Specify an explicit, nonempty index prefix and the exact nonempty prefix configured on the RedisLayer. Use disjoint prefixes. CacheStack rejects multiple layers or a mismatched client or value prefix:
+Opt in only when a **single RedisLayer is the authoritative value store** and the index uses the **same ioredis client instance** as the layer (standalone Redis or Sentinel primary). Specify an explicit, nonempty index prefix and the exact nonempty prefix configured on the RedisLayer. Use disjoint prefixes. Use the default `write-through` strategy. CacheStack rejects `write-behind`, multiple layers, or a mismatched client or value prefix.
+
+With write-behind, a lookup or sweep could remove a fresh tag while its value is still queued. If you need deferred writes, leave `authoritativeValuePrefix` unset; ordinary tag invalidation remains available without pruning.
+
+Example with write-through:
 
 ```ts
 import { CacheStack, RedisLayer, RedisTagIndex } from 'layercache'

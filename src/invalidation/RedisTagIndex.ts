@@ -1,6 +1,6 @@
 import type Redis from 'ioredis'
 import { VALIDATE_REDIS_TAG_INDEX_AUTHORITY, matchesRedisValueLocation } from '../internal/RedisTagIndexAuthority'
-import type { CacheLayer, CacheLogger, CacheTagIndex } from '../types'
+import type { CacheLayer, CacheLogger, CacheStackOptions, CacheTagIndex } from '../types'
 import { PatternMatcher } from './PatternMatcher'
 
 const DEFAULT_KNOWN_KEYS_SHARDS = 16
@@ -90,7 +90,8 @@ interface RedisTagIndexOptions {
   /**
    * Optional RedisLayer key prefix when that layer is the only authoritative store
    * and uses this same standalone/Sentinel primary and database. Enables lazy
-   * cleanup of missing values. Leave unset for independent or multi-layer storage.
+   * cleanup of missing values. Requires write-through in CacheStack. Leave unset
+   * when using write-behind, independent stores, or multiple layers.
    */
   authoritativeValuePrefix?: string
 }
@@ -136,9 +137,17 @@ export class RedisTagIndex implements CacheTagIndex {
     }
   }
 
-  [VALIDATE_REDIS_TAG_INDEX_AUTHORITY](layers: readonly CacheLayer[]): void {
+  [VALIDATE_REDIS_TAG_INDEX_AUTHORITY](
+    layers: readonly CacheLayer[],
+    writeStrategy: CacheStackOptions['writeStrategy']
+  ): void {
     const prefix = this.authoritativeValuePrefix
     if (prefix === undefined) return
+    if (writeStrategy === 'write-behind') {
+      throw new Error(
+        'RedisTagIndex authoritative pruning does not support writeStrategy "write-behind". Use "write-through" or omit authoritativeValuePrefix.'
+      )
+    }
     const [layer] = layers
     if (layers.length !== 1 || layer === undefined || !matchesRedisValueLocation(layer, this.client, prefix)) {
       throw new Error(
