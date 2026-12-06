@@ -630,6 +630,15 @@ await Promise.all(
 
 ---
 
+### When a Shared Fetch Times Out
+
+With `stampedeEntryTimeoutMs` set, the first caller to time out stops new
+callers from joining the stuck fetch. Requests already waiting keep their
+own deadlines. A timeout from `backgroundRefreshTimeoutMs` does not cancel
+a shared fetch if a foreground request is still waiting for it. Pass the
+fetcher's `signal` to your origin client so it can stop when the shared
+fetch itself is cancelled.
+
 ## Best Practices
 
 ### 1. Enable Graceful Degradation

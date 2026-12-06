@@ -95,18 +95,20 @@ await cache.get('user:42', async ({ signal }) => {
 ```
 
 For a locally deduplicated fetch, `stampedeEntryTimeoutMs` bounds each
-caller's wait; the shared signal aborts only when no callers still wait.
+caller's wait. After the first timeout, new callers no longer join that
+fetch and can try again. Existing callers keep their own deadlines, and the
+guard only aborts the old fetch once no callers are still waiting.
+
 A refresh started in the background uses `backgroundRefreshTimeoutMs`.
-If a background refresh only joined an existing foreground fetch, its
-own timeout does not abort that shared foreground work.
+If it times out while a foreground request still needs the same fetch, only
+the background refresh stops waiting. If no other caller is waiting, the
+refresh may abort the fetch, and new callers won't join the aborted work.
 `RedisSingleFlightCoordinator` also cancels when it can no longer guarantee
 its lock is valid. Custom coordinators can pass a lease-loss signal to their
 worker to opt into this behavior.
 
 Cancellation is cooperative. A fetcher that ignores the signal can still
-finish, but a result that arrives after cancellation is not stored. A
-background fetch that ignores cancellation remains deduplicated until it
-settles.
+finish, but its result is not cached after cancellation.
 
 #### `cache.getOrThrow<T>(key, fetcher?, options?): Promise<T>`
 
