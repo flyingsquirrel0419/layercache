@@ -1,7 +1,7 @@
 import type { CacheLayer } from '../types'
 
 /** Internal opt-in for a shared backend with atomic compare-and-delete. */
-export const captureConditionalDelete = Symbol('layercache.captureConditionalDelete')
+export const captureConditionalDelete = Symbol.for('layercache.captureConditionalDelete')
 
 export interface ConditionalCacheDelete {
   readonly existed: boolean

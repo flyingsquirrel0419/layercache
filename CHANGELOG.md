@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Run the CLI when invoked through the npm-installed `layercache` binary. `--help` and `-h` print usage without connecting to Redis. (#130)
 - Preserve unchanged Redis tag memberships during retags and reconcile concurrent index updates atomically when scripting is allowed. On Redis 7.0, accounts without `TYPE` access now use the non-atomic fallback before any script writes. This does not make cache value writes and tag registration atomic. (#141)
+- Keep tag metadata when a cache read fails or is skipped. In authoritative Redis mode, successful origin responses still return when indexing fails under graceful degradation. (#142)
+- Preserve concurrent tag registrations on detected retag and delete conflicts. Authoritative deletes check that the value is still absent before removing index entries. (#142)
+- Migrate fallback serializer values only when the Redis payload still matches, preserving its existing TTL. (#142)
 - Preserve existing scoped Redis permissions for full tag removal and retagging. Reverse keys use `DEL` and, for retags, `SADD`; `SREM` is only needed on forward and known-key sets. (#142)
 - Under graceful degradation, Redis errors during automatic miss cleanup no longer block origin fetches. Explicit lookups still surface errors; pruning checks index key types before changing memberships so malformed entries can be retried. (#142)
 - Enforce Redis pruning topology rules when apps mix the installed ESM and CommonJS builds. Sliding reads conditionally remove corrupt data without deleting a concurrent replacement. (#142)

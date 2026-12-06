@@ -1178,9 +1178,13 @@ on its standalone or Sentinel-backed Redis server when the client may run
 Clients explicitly denied `EVAL` or its read-only `TYPE` preflight use a
 non-atomic update that preserves unchanged forward memberships. Full removal
 and retagging use `DEL` on the reverse key; retagging rebuilds it with
-`SADD`, so neither needs `SREM` on reverse keys. Only the script reconciles
-concurrent retags atomically. Upgrade all writers sharing the index; no index
-key migration is required.
+`SADD`, so neither needs `SREM` on reverse keys. When a scripted retag
+detects an intervening index update, its retry keeps the current and requested
+tags rather than dropping the concurrent writer's tags. This may retain an
+extra tag until the next uncontended retag. For a cache delete without
+authoritative pruning, a detected conflict leaves the newer index intact
+instead of retrying removal. Without scripting, concurrent updates are still
+not atomic. Upgrade all writers sharing the index; no key migration is required.
 
 Without authoritative pruning, a cache read miss leaves Redis index metadata
 alone because it cannot distinguish expiration from a concurrent write or a
@@ -1193,6 +1197,8 @@ registered yet. For a write-through operation, awaiting successful tag
 registration before invalidating avoids this particular window. Deferred writes
 and competing processes require separate coordination. Use an external
 serialization policy if invalidation must exclude overlapping writers.
+
+Fallback serializer migration compares the stored bytes before rewriting and preserves the existing Redis TTL. If the bytes have changed, the key is gone, or scripting is not permitted, the original read result is still returned without rewriting the stored value.
 
 #### Prune Expired Redis Tag Members
 
@@ -1214,13 +1220,13 @@ const tagIndex = new RedisTagIndex({
 const cache = new CacheStack([values], { tagIndex })
 ```
 
-Tag, prefix and pattern lookups exclude members successfully pruned before counting matches. The initial existence probes are pipelined by scan page; each missing result then needs a separate index check. Redis rechecks payload existence atomically with index removal on lookups, sweeps, and cache misses. Entries with a retained payload, including stale values and keys with no TTL, stay indexed.
+Tag, prefix and pattern lookups exclude members successfully pruned before counting matches. The initial existence probes are pipelined by scan page; each missing result then needs a separate index check. Redis rechecks payload existence atomically with index removal on lookups, sweeps, confirmed cache misses, and after cache deletes. If a replacement payload is already present, its index entries are retained. Entries with a retained payload, including stale values and keys with no TTL, stay indexed.
 
 A contended member whose tags cannot be verified after retries stays indexed and counts toward `invalidationMaxKeys`. If it takes the result over the limit, invalidation fails before deleting any matching value. A sweep is not a consistent snapshot.
 
 With `slidingTtl`, Redis compares the exact bytes read, not the identity of the key or its previous TTL. If the value is absent or has different bytes at extension time, the hit can still be returned, but no write-back occurs. A key restored with identical bytes can still receive the extension. Sliding reads remove an undecodable payload only when those same bytes are still present.
 
-With `gracefulDegradation`, a Redis error during automatic miss cleanup is reported without blocking the read or its origin fetch. Explicit tag lookups and sweeps still surface failures; an index entry that cannot be classified is not treated as missing.
+With `gracefulDegradation`, failed or skipped cache reads are not treated as evidence that index entries are stale. An automatic miss-cleanup error on the authoritative Redis store is reported without blocking the origin fetch. If the shared layer is already degraded, the fetched value is returned without writing or indexing it. A failed index update after an origin write does not reject the fetched result; LayerCache attempts to discard only the payload from that write. If Redis also rejects cleanup, the payload can remain until explicitly removed or its TTL (if set) expires. Explicit writes, tag lookups, and sweeps still surface index failures.
 
 **Redis permissions for pruning.** Allow both the value and index prefixes for the shared Redis account. Redis checks the key arguments to `EVAL` before running the script; read-only key access for the value prefix can be rejected (verified on Redis 7.0). Keep key access limited to the two prefixes rather than granting access to the whole database. In addition to the RedisLayer and regular tag-index permissions, allow:
 

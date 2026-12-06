@@ -263,8 +263,9 @@ export class CacheStackReader {
     }
   }
 
-  async readLayerEntry(layer: CacheLayer, key: string): Promise<unknown | null> {
+  async readLayerEntry(layer: CacheLayer, key: string, onUncertain?: () => void): Promise<unknown | null> {
     if (this.options.shouldSkipLayer(layer)) {
+      onUncertain?.()
       return null
     }
 
@@ -272,6 +273,7 @@ export class CacheStackReader {
       try {
         return await layer.getEntry(key)
       } catch (error) {
+        onUncertain?.()
         return this.options.handleLayerFailure(layer, 'read', error)
       }
     }
@@ -279,6 +281,7 @@ export class CacheStackReader {
     try {
       return await layer.get(key)
     } catch (error) {
+      onUncertain?.()
       return this.options.handleLayerFailure(layer, 'read', error)
     }
   }
@@ -366,6 +369,7 @@ export class CacheStackReader {
       keyEpoch: this.options.maintenance.currentKeyEpoch(key)
     }
     let sawRetainableValue = false
+    let uncertainRead = false
 
     for (let index = 0; index < this.options.layers.length; index += 1) {
       const layer = this.options.layers[index]
@@ -374,11 +378,16 @@ export class CacheStackReader {
       const slidingRead =
         this.options.authoritativeRedis && options?.slidingTtl && !this.options.shouldSkipLayer(layer)
           ? await readForSlidingTtl(layer, key)?.catch(async (error): Promise<SlidingRead> => {
+              uncertainRead = true
               await this.options.handleLayerFailure(layer, 'read', error)
               return { stored: null }
             })
           : undefined
-      const stored = slidingRead ? slidingRead.stored : await this.readLayerEntry(layer, key)
+      const stored = slidingRead
+        ? slidingRead.stored
+        : await this.readLayerEntry(layer, key, () => {
+            uncertainRead = true
+          })
       const readDuration = performance.now() - readStart
       this.options.metricsCollector.recordLatency(layer.name, readDuration)
       if (stored === null) {
@@ -418,7 +427,7 @@ export class CacheStackReader {
       }
     }
 
-    if (!sawRetainableValue) {
+    if (!sawRetainableValue && !uncertainRead) {
       await this.cleanUpReadMiss(key)
     }
 

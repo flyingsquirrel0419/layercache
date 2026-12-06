@@ -1,6 +1,7 @@
 import type Redis from 'ioredis'
 import {
   CLEAN_UP_CACHE_MISS,
+  REMOVE_AFTER_CACHE_DELETE,
   VALIDATE_REDIS_TAG_INDEX_AUTHORITY,
   matchesRedisValueLocation
 } from '../internal/RedisTagIndexAuthority'
@@ -230,14 +231,35 @@ export class RedisTagIndex implements CacheTagIndex {
     await this.replaceMemberships(key, [], true)
   }
 
-  private async replaceMemberships(key: string, tags: string[], remove: boolean): Promise<void> {
+  async [REMOVE_AFTER_CACHE_DELETE](key: string): Promise<void> {
+    if (this.authoritativeValuePrefix !== undefined) {
+      await this.retainIndexedKey(key, `${this.authoritativeValuePrefix}${key}`)
+      return
+    }
+    await this.replaceMemberships(key, [], true, true)
+  }
+
+  private async replaceMemberships(
+    key: string,
+    tags: string[],
+    remove: boolean,
+    preserveOnConflict = false
+  ): Promise<void> {
     const reverseKey = this.keyTagsKey(key)
     const knownKey = this.knownKeysKeyFor(key)
     const legacyKey = remove ? this.legacyKnownKeysKey() : knownKey
 
     for (let attempt = 0; attempt < MAX_MEMBERSHIP_ATTEMPTS; attempt++) {
       const previousTags = await this.client.smembers(reverseKey)
-      const keys = [reverseKey, knownKey, legacyKey, ...[...previousTags, ...tags].map((tag) => this.tagKeysKey(tag))]
+      // For a retag that lost the snapshot race, the other writer may own
+      // the payload. Keep both sets rather than deleting the winner's tags.
+      const nextTags = !remove && attempt > 0 ? [...new Set([...previousTags, ...tags])] : tags
+      const keys = [
+        reverseKey,
+        knownKey,
+        legacyKey,
+        ...[...previousTags, ...nextTags].map((tag) => this.tagKeysKey(tag))
+      ]
       let committed: unknown
       try {
         committed = await this.client.eval(
@@ -248,24 +270,27 @@ export class RedisTagIndex implements CacheTagIndex {
           remove ? '1' : '0',
           previousTags.length,
           ...previousTags,
-          ...tags
+          ...nextTags
         )
       } catch (error) {
         if (!isEvalUnavailable(error)) throw error
         // The server rejected EVAL before running it. An ambiguous failure
         // (e.g. a timeout) must not repeat a possibly committed mutation.
-        await this.replaceLegacyMemberships(key, previousTags, tags, remove)
+        if (attempt > 0 && !remove) throw new Error('RedisTagIndex requires scripting to preserve concurrent retags.')
+        await this.replaceLegacyMemberships(key, previousTags, nextTags, remove)
         return
       }
 
       // stringNumbers clients represent integer replies as strings.
       if (committed === 1 || committed === '1') return
+      if (preserveOnConflict && (committed === 0 || committed === '0')) return
       if (committed === -1 || committed === '-1') {
         throw new Error('WRONGTYPE RedisTagIndex requires set keys.')
       }
       if (committed === -2 || committed === '-2') {
         // The TYPE ACL was denied during read-only script preflight.
-        await this.replaceLegacyMemberships(key, previousTags, tags, remove)
+        if (attempt > 0 && !remove) throw new Error('RedisTagIndex requires scripting to preserve concurrent retags.')
+        await this.replaceLegacyMemberships(key, previousTags, nextTags, remove)
         return
       }
     }

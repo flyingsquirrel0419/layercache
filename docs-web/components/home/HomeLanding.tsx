@@ -114,7 +114,7 @@ export function HomeLanding() {
             GitHub
           </a>
         </div>
-        <p className={styles.footerNote}>Apache-2.0 · 1,138 test runs passed · Node.js ≥ 20</p>
+        <p className={styles.footerNote}>Apache-2.0 · 1,167 test runs passed · Node.js ≥ 20</p>
       </section>
     </main>
   );

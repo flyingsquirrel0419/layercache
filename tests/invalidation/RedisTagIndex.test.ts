@@ -1,10 +1,13 @@
 import { Cluster, type Redis } from 'ioredis'
 import { describe, expect, it, vi } from 'vitest'
 import { CacheStack } from '../../src/CacheStack'
+import { captureConditionalDelete } from '../../src/internal/ConditionalCacheDelete'
+import { READ_FOR_SLIDING_TTL } from '../../src/internal/RedisTagIndexAuthority'
 import { RedisTagIndex } from '../../src/invalidation/RedisTagIndex'
+import { TagIndex } from '../../src/invalidation/TagIndex'
 import { MemoryLayer } from '../../src/layers/MemoryLayer'
 import { RedisLayer } from '../../src/layers/RedisLayer'
-import { createTestRedis, realRedisTest } from '../helpers/test-redis'
+import { createTestRedis, isRealRedis, realRedisTest } from '../helpers/test-redis'
 
 describe('RedisTagIndex', () => {
   it('tracks tags, supports tag lookups, and removes reverse indexes', async () => {
@@ -55,9 +58,9 @@ describe('RedisTagIndex', () => {
     })
 
     await first.track('user:1', ['final', 'keep', 'final'])
-    expect((await first.tagsForKey('user:1')).sort()).toEqual(['final', 'keep'])
+    expect((await first.tagsForKey('user:1')).sort()).toEqual(['final', 'intermediate', 'keep'])
     await expect(first.keysForTag('original')).resolves.toEqual([])
-    await expect(first.keysForTag('intermediate')).resolves.toEqual([])
+    await expect(first.keysForTag('intermediate')).resolves.toEqual(['user:1'])
     await expect(first.keysForTag('keep')).resolves.toEqual(['user:1'])
     await expect(first.keysForTag('final')).resolves.toEqual(['user:1'])
   })
@@ -796,6 +799,180 @@ describe('Redis miss cleanup and sliding TTL', () => {
     vi.spyOn(layer, 'getMany').mockRejectedValue(new Error('Redis is down'))
     await expect(cache.mget([{ key: 'one' }, { key: 'two' }])).resolves.toEqual([undefined, undefined])
     expect(evaluate).not.toHaveBeenCalled()
+  })
+
+  it('keeps tags for uncertain bulk misses while still cleaning separate confirmed misses', async () => {
+    const client = createTestRedis()
+    const values = new RedisLayer({ client, prefix: 'bulk-fail:' })
+    const index = new TagIndex()
+    const stack = new CacheStack([values], { tagIndex: index, gracefulDegradation: { retryAfterMs: 25 } })
+    await stack.set('live', 'cached', { ttl: 60_000, tags: ['live-tag'] })
+    await index.track('confirmed', ['dead-tag'])
+    vi.spyOn(values, 'getMany').mockRejectedValueOnce(new Error('transient read failure'))
+    await expect(stack.mget([{ key: 'live' }])).resolves.toEqual([undefined])
+    await expect(index.keysForTag('live-tag')).resolves.toEqual(['live'])
+    await vi.waitFor(async () => {
+      await stack.mget([{ key: 'confirmed' }])
+      await expect(index.keysForTag('dead-tag')).resolves.toEqual([])
+    })
+    await expect(stack.mget([{ key: 'confirmed' }])).resolves.toEqual([undefined])
+    await expect(index.keysForTag('dead-tag')).resolves.toEqual([])
+    await stack.invalidateByTag('live-tag')
+    await expect(values.get('live')).resolves.toBeNull()
+  })
+
+  it('returns a tagged origin result without indexing it once shared Redis is degraded', async () => {
+    const redis = createTestRedis()
+    const layer = new RedisLayer({ client: redis, prefix: 'degraded-origin:value:' })
+    const index = new RedisTagIndex({
+      client: redis,
+      prefix: 'degraded-origin:index',
+      authoritativeValuePrefix: 'degraded-origin:value:'
+    })
+    const stack = new CacheStack([layer], { tagIndex: index, gracefulDegradation: true })
+    await index.track('miss', ['previous-tag'])
+    const track = vi.spyOn(index, 'track')
+    vi.spyOn(redis, 'eval').mockRejectedValue(new Error('Redis is unavailable'))
+    const origin = vi.fn().mockResolvedValue('fresh')
+    await expect(stack.get('miss', origin, { tags: ['fresh-tag'] })).resolves.toBe('fresh')
+    expect(track).not.toHaveBeenCalled()
+    expect(origin).toHaveBeenCalledTimes(1)
+    await expect(layer.get('miss')).resolves.toBeNull()
+  })
+
+  it.each(['owned', 'replaced', 'strict', 'cleanup-fails'] as const)(
+    'handles an origin tag-write failure without removing a newer value (%s)',
+    async (mode) => {
+      const client = createTestRedis()
+      const second = client.duplicate()
+      const valuePrefix = `origin-tag-failure:${mode}:value:`
+      const indexPrefix = `origin-tag-failure:${mode}:index`
+      const layer = new RedisLayer({ client, prefix: valuePrefix })
+      const newer = new RedisLayer({ client: second, prefix: valuePrefix })
+      const indexOptions = { prefix: indexPrefix, authoritativeValuePrefix: valuePrefix }
+      const index = new RedisTagIndex({ client, ...indexOptions })
+      const writer = new CacheStack([newer], { tagIndex: new RedisTagIndex({ client: second, ...indexOptions }) })
+      const stack = new CacheStack([layer], { tagIndex: index, gracefulDegradation: mode !== 'strict' })
+      if (!isRealRedis || mode === 'cleanup-fails') {
+        // ioredis-mock does not reproduce the binary Lua comparison; keep the
+        // real operation for integration and observe its routing in unit tests.
+        vi.spyOn(layer, captureConditionalDelete).mockImplementation(async (key) => ({
+          existed: true,
+          stored: await layer.getEntry(key),
+          deleteIfUnchanged: async () => {
+            if (mode === 'cleanup-fails') throw new Error('cleanup also failed')
+            await layer.delete(key)
+            return true
+          }
+        }))
+      }
+      const errors = vi.fn()
+      stack.on('error', errors)
+      const origin = vi.fn().mockResolvedValue('origin')
+      const error = new Error('Index registration failed')
+      vi.spyOn(index, 'track').mockImplementationOnce(async () => {
+        if (mode === 'replaced') await writer.set('k', 'new value', { tags: ['new-tag'] })
+        throw error
+      })
+
+      const fetched = stack.get('k', origin, { tags: ['origin-tag'] })
+      if (mode === 'strict') await expect(fetched).rejects.toBe(error)
+      else await expect(fetched).resolves.toBe('origin')
+      expect(origin).toHaveBeenCalledTimes(1)
+      await expect(newer.get('k')).resolves.toBe(mode === 'owned' ? null : mode === 'replaced' ? 'new value' : 'origin')
+      if (mode === 'cleanup-fails') {
+        expect(errors).toHaveBeenCalledWith(expect.objectContaining({ operation: 'failed-origin-store-cleanup' }))
+      }
+      if (mode === 'replaced') {
+        await writer.invalidateByTag('new-tag')
+        await expect(newer.get('k')).resolves.toBeNull()
+      }
+    }
+  )
+
+  it.each(['bulk-fallback', 'sliding-read', 'write'] as const)(
+    'does not destructively clean tags when a cache operation fails (%s)',
+    async (mode) => {
+      const client = createTestRedis()
+      const prefix = `failed-cache-op:${mode}:value:`
+      const layer = new RedisLayer({ client, prefix })
+      const index = new RedisTagIndex({
+        client,
+        prefix: `failed-cache-op:${mode}:index`,
+        authoritativeValuePrefix: prefix
+      })
+      const stack = new CacheStack([layer], { tagIndex: index, gracefulDegradation: true })
+      const error = new Error('temporary Redis error')
+      const cleanup = vi.spyOn(client, 'eval')
+      if (mode === 'bulk-fallback') {
+        Object.defineProperty(layer, 'getMany', { value: undefined })
+        vi.spyOn(layer, 'getEntry').mockRejectedValueOnce(error)
+        await expect(stack.mget([{ key: 'k' }])).resolves.toEqual([undefined])
+      } else if (mode === 'sliding-read') {
+        vi.spyOn(layer, READ_FOR_SLIDING_TTL).mockRejectedValueOnce(error)
+        await expect(stack.get('k', undefined, { slidingTtl: true })).resolves.toBeUndefined()
+      } else {
+        vi.spyOn(layer, 'set').mockRejectedValueOnce(error)
+        const track = vi.spyOn(index, 'track')
+        await expect(stack.get('k', async () => 'origin', { tags: ['tag'] })).resolves.toBe('origin')
+        expect(track).not.toHaveBeenCalled()
+        return
+      }
+      expect(cleanup).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each([false, true])(
+    'does not remove a replacement tag after stack delete (pruning: %s)',
+    async (authoritative) => {
+      const client = createTestRedis()
+      const second = client.duplicate()
+      const valuePrefix = `delete-race:${authoritative}:value:`
+      const prefix = `delete-race:${authoritative}:index`
+      const values = new RedisLayer({ client, prefix: valuePrefix })
+      const writerValues = new RedisLayer({ client: second, prefix: valuePrefix })
+      const options = { prefix, ...(authoritative ? { authoritativeValuePrefix: valuePrefix } : {}) }
+      const index = new RedisTagIndex({ client, ...options })
+      const stack = new CacheStack([values], { tagIndex: index })
+      const writer = new CacheStack([writerValues], { tagIndex: new RedisTagIndex({ client: second, ...options }) })
+      await stack.set('k', 'old', { tags: ['old-tag'] })
+      const read = client.smembers.bind(client)
+      vi.spyOn(client, 'smembers').mockImplementationOnce(async (key) => {
+        const snapshot = await read(key)
+        await writer.set('k', 'replacement', { tags: ['new-tag'] })
+        return snapshot
+      })
+      await stack.delete('k')
+      await expect(values.get('k')).resolves.toBe('replacement')
+      await expect(index.keysForTag('new-tag')).resolves.toEqual(['k'])
+      await writer.invalidateByTag('new-tag')
+      await expect(writerValues.get('k')).resolves.toBeNull()
+    }
+  )
+
+  it('retains the current payload tag when an older retag retries', async () => {
+    const client = createTestRedis()
+    const second = client.duplicate()
+    const prefix = 'retag-payload:'
+    const values = new RedisLayer({ client, prefix: `${prefix}value:` })
+    const writerValues = new RedisLayer({ client: second, prefix: `${prefix}value:` })
+    const index = new RedisTagIndex({ client, prefix: `${prefix}index` })
+    const stack = new CacheStack([values], { tagIndex: index })
+    const writer = new CacheStack([writerValues], {
+      tagIndex: new RedisTagIndex({ client: second, prefix: `${prefix}index` })
+    })
+    await stack.set('k', 'old', { tags: ['old-tag'] })
+    const read = client.smembers.bind(client)
+    vi.spyOn(client, 'smembers').mockImplementationOnce(async (key) => {
+      const snapshot = await read(key)
+      await writer.set('k', 'newest', { tags: ['new-tag'] })
+      return snapshot
+    })
+    await stack.set('k', 'earlier', { tags: ['earlier-tag'] })
+    await expect(values.get('k')).resolves.toBe('newest')
+    await expect(index.keysForTag('new-tag')).resolves.toEqual(['k'])
+    await writer.invalidateByTag('new-tag')
+    await expect(values.get('k')).resolves.toBeNull()
   })
 
   it('surfaces cleanup failures when graceful degradation is not enabled', async () => {

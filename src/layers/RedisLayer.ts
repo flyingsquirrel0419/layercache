@@ -544,7 +544,7 @@ export class RedisLayer implements CacheLayer {
       try {
         const value = serializer.deserialize<T>(decodedPayload)
         if (repair === true && serializer !== this.primarySerializer()) {
-          await this.rewriteWithPrimarySerializer(key, value).catch(() => undefined)
+          await this.rewriteWithPrimarySerializer(key, value, payload).catch(() => undefined)
         }
         return value
       } catch {
@@ -574,21 +574,14 @@ export class RedisLayer implements CacheLayer {
     }
   }
 
-  private async rewriteWithPrimarySerializer(key: string, value: unknown): Promise<void> {
-    const serialized = this.primarySerializer().serialize(value)
-    const payload = await this.encodePayload(serialized)
-    const ttl = await this.runCommand(`rewrite-ttl(${this.displayKey(key)})`, () =>
-      this.client.pttl(this.withPrefix(key))
-    )
-    if (ttl > 0) {
-      await this.runCommand(`rewrite-set(${this.displayKey(key)})`, () =>
-        this.client.set(this.withPrefix(key), payload as never, 'PX', ttl)
-      )
-      return
-    }
-
-    await this.runCommand(`rewrite-set(${this.displayKey(key)})`, () =>
-      this.client.set(this.withPrefix(key), payload as never)
+  private async rewriteWithPrimarySerializer(
+    key: string,
+    value: unknown,
+    sampledPayload: string | Buffer
+  ): Promise<void> {
+    const payload = await this.encodePayload(this.primarySerializer().serialize(value))
+    await this.runCommand(`rewrite-if-unchanged(${this.displayKey(key)})`, () =>
+      this.client.eval(MUTATE_IF_UNCHANGED, 1, this.withPrefix(key), sampledPayload, 'replace', payload)
     )
   }
 
