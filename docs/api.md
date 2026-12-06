@@ -1239,7 +1239,8 @@ RedisTagIndex updates the forward and reverse membership sets atomically
 on its standalone or Sentinel-backed Redis server when the client may run
 `EVAL` and its `TYPE`, `SMEMBERS`, `SADD`, and `SREM` commands.
 Clients explicitly denied `EVAL` or its read-only `TYPE` preflight use a
-non-atomic update that preserves unchanged memberships. Older clients also
+non-atomic update that preserves unchanged memberships. This fallback still
+requires permission to run the underlying set commands. Older clients also
 lack the concurrent-retag guarantee; upgrade all writers sharing the index.
 No index key migration is required.
 

@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Run the CLI when invoked through the npm-installed `layercache` binary. `--help` and `-h` print usage without connecting to Redis. (#130)
-- Preserve unchanged Redis tag memberships during retags and reconcile concurrent index updates atomically when scripting is allowed. This does not make cache value writes and tag registration atomic. (#141)
+- Preserve unchanged Redis tag memberships during retags and reconcile concurrent index updates atomically when scripting is allowed. On Redis 7.0, accounts without `TYPE` access now use the non-atomic fallback before any script writes. This does not make cache value writes and tag registration atomic. (#141)
 
 - Let new requests recover after the first caller times out on a stuck fetch. Existing callers keep their own deadlines, and a late result cannot overwrite fresh cache data. (#133, #139)
 - Stop waiting on a timed-out background refresh without cancelling a shared fetch that a foreground request still needs. (#134, #139)

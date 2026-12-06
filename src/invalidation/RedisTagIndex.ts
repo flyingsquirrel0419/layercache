@@ -24,6 +24,9 @@ end
 -- Redis scripts do not roll back a failed command. Check the types before
 -- mutating so an accidentally reused prefix does not leave a partial update.
 for i = 2, #KEYS do
+  -- Redis 7.0 can abort the whole script on an ACL denial, even with pcall.
+  -- Detect denial before invoking TYPE, while no writes have been attempted.
+  if redis.acl_check_cmd and not redis.acl_check_cmd('TYPE', KEYS[i]) then return -2 end
   local reply = redis.pcall('TYPE', KEYS[i])
   if type(reply) == 'table' and reply.err then
     if string.find(reply.err, 'ACL', 1, true) or string.find(reply.err, 'NOPERM', 1, true) then return -2 end

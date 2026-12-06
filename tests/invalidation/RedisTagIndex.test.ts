@@ -208,14 +208,18 @@ describe('RedisTagIndex', () => {
     }
   })
 
-  it('does not fall back after an ambiguous script failure', async () => {
+  it.each([
+    new Error('Redis operation timed out'),
+    Object.assign(new Error("ERR The user executing the script can't run this command or subcommand"), {
+      name: 'ReplyError'
+    })
+  ])('does not fall back after an ambiguous script failure: %s', async (error) => {
     const redis = createTestRedis()
-    const index = new RedisTagIndex({ client: redis, prefix: 'tags:script-timeout' })
-    const timeout = new Error('Redis operation timed out')
-    vi.spyOn(redis, 'eval').mockRejectedValueOnce(timeout)
+    const index = new RedisTagIndex({ client: redis, prefix: 'tags:script-error' })
+    vi.spyOn(redis, 'eval').mockRejectedValueOnce(error)
     const pipeline = vi.spyOn(redis, 'pipeline')
 
-    await expect(index.track('user:1', ['people'])).rejects.toBe(timeout)
+    await expect(index.track('user:1', ['people'])).rejects.toBe(error)
     expect(pipeline).not.toHaveBeenCalled()
   })
 
