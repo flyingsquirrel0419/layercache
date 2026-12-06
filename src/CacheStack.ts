@@ -43,7 +43,7 @@ import { CircuitBreakerManager } from './internal/CircuitBreakerManager'
 import { FailureBackoff } from './internal/FailureBackoff'
 import { FetchRateLimiter } from './internal/FetchRateLimiter'
 import { MetricsCollector } from './internal/MetricsCollector'
-import { validateRedisTagIndexAuthority } from './internal/RedisTagIndexAuthority'
+import { cleanUpCacheMiss, validateRedisTagIndexAuthority } from './internal/RedisTagIndexAuthority'
 import { isStoredValueEnvelope, resolveStoredValue } from './internal/StoredValue'
 import { TtlResolver } from './internal/TtlResolver'
 import { TagIndex } from './invalidation/TagIndex'
@@ -192,7 +192,8 @@ export class CacheStack extends EventEmitter {
     }
 
     this.validateConfiguration()
-    validateRedisTagIndexAuthority(options.tagIndex, layers, options.writeStrategy)
+    const authoritativeRedis = validateRedisTagIndexAuthority(options.tagIndex, layers, options.writeStrategy)
+    if (authoritativeRedis) this.layers = [...layers]
 
     const maxProfileEntries = options.maxProfileEntries ?? DEFAULT_MAX_PROFILE_ENTRIES
     this.maintenance = new CacheStackMaintenance(options.writeCoordination)
@@ -298,6 +299,7 @@ export class CacheStack extends EventEmitter {
     })
     this.reader = new CacheStackReader({
       layers: this.layers,
+      authoritativeRedis,
       metricsCollector: this.metricsCollector,
       maintenance: this.maintenance,
       tagIndex: this.tagIndex,
@@ -432,7 +434,7 @@ export class CacheStack extends EventEmitter {
       }
 
       if (!sawRetainableValue) {
-        await this.tagIndex.remove(normalizedKey)
+        await cleanUpCacheMiss(this.tagIndex, normalizedKey)
       }
       this.metricsCollector.increment('misses')
       this.logger.debug?.('miss', { key: normalizedKey, mode: 'getEntry' })
@@ -768,7 +770,7 @@ export class CacheStack extends EventEmitter {
 
       if (pending.size > 0) {
         for (const key of pending) {
-          await this.tagIndex.remove(key)
+          await cleanUpCacheMiss(this.tagIndex, key)
           this.metricsCollector.increment('misses', indexesByKey.get(key)?.length ?? 1)
         }
       }

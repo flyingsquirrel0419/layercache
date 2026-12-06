@@ -3,7 +3,7 @@ import { promisify } from 'node:util'
 import { brotliCompress, createBrotliDecompress, createGunzip, gzip } from 'node:zlib'
 import type { Cluster, Redis } from 'ioredis'
 import { type ConditionalCacheDelete, captureConditionalDelete } from '../internal/ConditionalCacheDelete'
-import { MATCH_REDIS_VALUE_LOCATION } from '../internal/RedisTagIndexAuthority'
+import { MATCH_REDIS_VALUE_LOCATION, READ_FOR_SLIDING_TTL, type SlidingRead } from '../internal/RedisTagIndexAuthority'
 import { unwrapStoredValue } from '../internal/StoredValue'
 import { JsonSerializer } from '../serialization/JsonSerializer'
 import type { CacheLayer, CacheLayerEntryMutation, CacheLayerSetManyEntry, CacheSerializer } from '../types'
@@ -31,6 +31,13 @@ if ARGV[2] == 'delete' then
   return redis.call('DEL', KEYS[1])
 end
 redis.call('SET', KEYS[1], ARGV[3], 'KEEPTTL')
+return 1
+`
+
+const EXTEND_IF_UNCHANGED = `
+local current = redis.call('GET', KEYS[1])
+if not current or current ~= ARGV[1] then return 0 end
+redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
 return 1
 `
 
@@ -145,6 +152,25 @@ export class RedisLayer implements CacheLayer {
     }
 
     return this.deserializeOrDelete(key, payload)
+  }
+
+  async [READ_FOR_SLIDING_TTL](key: string): Promise<SlidingRead> {
+    this.validateKey(key)
+    const redisKey = this.withPrefix(key)
+    const payload = await this.runCommand(`get(${this.displayKey(key)})`, () => this.client.getBuffer(redisKey))
+    return {
+      stored: payload === null ? null : await this.deserializeOrDelete(key, payload, false),
+      extend: async (stored, ttl) => {
+        if (payload === null || ttl === undefined || ttl <= 0) return
+        const expiresAt = Date.now() + ttl
+        const replacement = await this.encodePayload(this.primarySerializer().serialize(stored))
+        const remaining = expiresAt - Date.now()
+        if (remaining <= 0) return
+        await this.runCommand(`extendIfUnchanged(${this.displayKey(key)})`, () =>
+          this.client.eval(EXTEND_IF_UNCHANGED, 1, redisKey, payload, replacement, remaining)
+        )
+      }
+    }
   }
 
   /** Applies a mutation only if the Redis payload still matches the snapshot. */

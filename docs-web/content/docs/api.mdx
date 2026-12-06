@@ -738,7 +738,7 @@ class MyCustomLayer implements CacheLayer {
 | `snapshotBaseDir` | `string \| false` | `process.cwd()` | Base directory for file snapshots |
 | `snapshotMaxBytes` | `number \| false` | - | Max snapshot file size |
 | `snapshotMaxEntries` | `number \| false` | - | Max entries in a snapshot |
-| `invalidationMaxKeys` | `number \| false` | - | Safety limit for invalidation scans |
+| `invalidationMaxKeys` | `number \| false` | - | Safety limit for invalidation scans; retained contended keys count |
 | `maxProfileEntries` | `number` | `100000` | Max size before pruning internal maps |
 
 All single-key and bulk writes use the same per-key ordering boundary so stale cleanup cannot overtake newer data. When a `writeCoordination` limit is reached, the write rejects with `CacheWriteSaturationError`; treat it as backpressure or increase a limit only after sizing the expected burst.
@@ -1174,12 +1174,18 @@ new CacheStack([...], { tagIndex })
 
 RedisTagIndex updates the forward and reverse membership sets atomically
 on its standalone or Sentinel-backed Redis server when the client may run
-`EVAL` and its `TYPE`, `SMEMBERS`, `SADD`, and `SREM` commands.
+`EVAL` and its `TYPE`, `SMEMBERS`, `SADD`, `SREM`, and `DEL` commands.
 Clients explicitly denied `EVAL` or its read-only `TYPE` preflight use a
-non-atomic update that preserves unchanged memberships. This fallback still
-requires permission to run the underlying set commands. Older clients also
-lack the concurrent-retag guarantee; upgrade all writers sharing the index.
-No index key migration is required.
+non-atomic update that preserves unchanged memberships. Full removal uses
+`DEL` on the reverse key and `SREM` on forward and known-key sets; retagging
+may still require `SREM` on the reverse key. Older clients lack the
+concurrent-retag guarantee; upgrade all writers sharing the index. No index
+key migration is required.
+
+Without authoritative pruning, a cache read miss leaves Redis index metadata
+alone because it cannot distinguish expiration from a concurrent write or a
+temporary read failure. Entries may remain indexed after expiry; use explicit
+deletion or invalidation to remove them, or enable pruning where supported.
 
 The cache value and tag membership are separate operations: an invalidation
 that overlaps a tagged write can still miss a value whose tags have not been
@@ -1208,16 +1214,21 @@ const tagIndex = new RedisTagIndex({
 const cache = new CacheStack([values], { tagIndex })
 ```
 
-Tag, prefix and pattern lookup prune encountered missing values before counting matching keys. Lookup pipelines existence probes by scan page. For each missing result, Redis rechecks existence atomically with index removal, so a payload recreated before removal is preserved. Actual Redis retention governs this check: stale values, sliding extensions and keys with no TTL remain indexed while the payload exists. Contended members that cannot be safely classified are left alone; a sweep is not a consistent snapshot.
+Tag, prefix and pattern lookups exclude members successfully pruned before counting matches. The initial existence probes are pipelined by scan page; each missing result then needs a separate index check. Redis rechecks payload existence atomically with index removal on lookups, sweeps, and cache misses. Entries with a retained payload, including stale values and keys with no TTL, stay indexed.
+
+A contended member whose tags cannot be verified after retries stays indexed and counts toward `invalidationMaxKeys`. If it takes the result over the limit, invalidation fails before deleting any matching value. A sweep is not a consistent snapshot.
+
+With `slidingTtl`, Redis extends the original hit only if its stored payload is still unchanged. If the value expired, was deleted or changed while the read was in progress, the hit can still be returned, but the old value is not written back.
 
 **Redis permissions for pruning.** Allow both the value and index prefixes for the shared Redis account. Redis checks the key arguments to `EVAL` before running the script; read-only key access for the value prefix can be rejected (verified on Redis 7.0). Keep key access limited to the two prefixes rather than granting access to the whole database. In addition to the RedisLayer and regular tag-index permissions, allow:
 
 | Where | Redis commands |
 |---|---|
 | Lookup and sweep | `SSCAN`, `EXISTS`, `SMEMBERS`, `EVAL` |
-| Inside the Lua script | `EXISTS`, `SCARD`, `SISMEMBER`, `SREM`, `DEL` |
+| Inside the pruning script | `EXISTS`, `SCARD`, `SISMEMBER`, `SREM`, `DEL` |
+| Inside the sliding TTL script (only when used) | `GET`, `SET` on the value prefix |
 
-Allowing `EVAL` does not grant permission to its commands. Pruning only reads the value key; `SREM` and `DEL` act on index keys. The restricted-permission fallback for tag updates above does not apply to pruning. If the Redis account cannot run these commands, leave `authoritativeValuePrefix` unset.
+Allowing `EVAL` does not grant permission to its commands. Pruning only reads the value key; `SREM` and `DEL` act on index keys. The restricted-permission fallback for tag updates does not apply to pruning or conditional sliding TTL. If the Redis account cannot run these commands, leave `authoritativeValuePrefix` unset.
 
 Read-driven pruning does not visit cold shards. For those, schedule one page per maintenance tick and pass the returned cursor to the next tick until it is null. The default argument starts a new pass; Redis SCAN COUNT is a hint and the number scanned can vary. Changing the configured shard count invalidates saved cursors.
 
@@ -1231,7 +1242,7 @@ async function pruneTagIndexPage() {
 }
 ```
 
-Do not use this mode if values can survive independently in Memory, Disk, Cluster, another Redis database or a different client key-prefix namespace. All writers must use compatible payload-first tag tracking with the same data location; this mode does not support writers that reserve a tag before writing the corresponding payload. A Redis miss in those topologies does not prove an entry is gone. Without the opt-in, lookup and storage layout stay unchanged; no migration or Redis 8 requirement is introduced.
+Do not use this mode if values can survive independently in Memory, Disk, Cluster, another Redis database or a different client key-prefix namespace. All writers must use compatible payload-first tag tracking with the same data location; this mode does not support writers that reserve a tag before writing the corresponding payload. A Redis miss in those topologies does not prove an entry is gone. No migration or Redis 8 requirement is introduced.
 
 ---
 

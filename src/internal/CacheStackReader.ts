@@ -31,6 +31,7 @@ import type { FailureBackoff } from './FailureBackoff'
 import type { FetchRateLimiter } from './FetchRateLimiter'
 import { FetchRateLimitError } from './FetchRateLimiter'
 import type { MetricsCollector } from './MetricsCollector'
+import { type SlidingRead, cleanUpCacheMiss, readForSlidingTtl } from './RedisTagIndexAuthority'
 import { isStoredValueEnvelope, remainingStoredTtlMs, resolveStoredValue } from './StoredValue'
 import type { TtlResolver } from './TtlResolver'
 
@@ -55,6 +56,7 @@ type ReadHit<T> =
       state: 'fresh' | 'stale-while-revalidate' | 'stale-if-error'
       layerIndex: number
       layerName: string
+      extendRedisTtl?: SlidingRead['extend']
     }
   | { found: false; value: undefined; stored: null; state: 'miss' }
 
@@ -75,6 +77,7 @@ interface EvictionSnapshot {
 interface CacheStackReaderOptions {
   // Direct service objects
   layers: CacheLayer[]
+  authoritativeRedis?: boolean
   metricsCollector: MetricsCollector
   maintenance: CacheStackMaintenance
   tagIndex: CacheTagIndex
@@ -351,7 +354,14 @@ export class CacheStackReader {
       const layer = this.options.layers[index]
       if (!layer) continue
       const readStart = performance.now()
-      const stored = await this.readLayerEntry(layer, key)
+      const slidingRead =
+        this.options.authoritativeRedis && options?.slidingTtl && !this.options.shouldSkipLayer(layer)
+          ? await readForSlidingTtl(layer, key)?.catch(async (error): Promise<SlidingRead> => {
+              await this.options.handleLayerFailure(layer, 'read', error)
+              return { stored: null }
+            })
+          : undefined
+      const stored = slidingRead ? slidingRead.stored : await this.readLayerEntry(layer, key)
       const readDuration = performance.now() - readStart
       this.options.metricsCollector.recordLatency(layer.name, readDuration)
       if (stored === null) {
@@ -386,12 +396,13 @@ export class CacheStackReader {
         stored,
         state: resolved.state,
         layerIndex: index,
-        layerName: layer.name
+        layerName: layer.name,
+        extendRedisTtl: slidingRead?.extend
       }
     }
 
     if (!sawRetainableValue) {
-      await this.options.tagIndex.remove(key)
+      await cleanUpCacheMiss(this.options.tagIndex, key)
     }
 
     this.options.logger.debug?.('miss', { key, mode })
@@ -996,7 +1007,11 @@ export class CacheStackReader {
         }
 
         try {
-          await layer.set(key, plan.refreshedStored, plan.refreshedStoredTtl)
+          if (this.options.authoritativeRedis) {
+            await hit.extendRedisTtl?.(plan.refreshedStored, plan.refreshedStoredTtl)
+          } else {
+            await layer.set(key, plan.refreshedStored, plan.refreshedStoredTtl)
+          }
         } catch (error) {
           await this.options.handleLayerFailure(layer, 'sliding-ttl', error)
         }

@@ -1,5 +1,9 @@
 import type Redis from 'ioredis'
-import { VALIDATE_REDIS_TAG_INDEX_AUTHORITY, matchesRedisValueLocation } from '../internal/RedisTagIndexAuthority'
+import {
+  CLEAN_UP_CACHE_MISS,
+  VALIDATE_REDIS_TAG_INDEX_AUTHORITY,
+  matchesRedisValueLocation
+} from '../internal/RedisTagIndexAuthority'
 import type { CacheLayer, CacheLogger, CacheStackOptions, CacheTagIndex } from '../types'
 import { PatternMatcher } from './PatternMatcher'
 
@@ -49,11 +53,12 @@ for i = 1, previousCount do
   local tag = ARGV[i + 3]
   if not retained[tag] then
     redis.call('SREM', KEYS[i + 3], key)
-    redis.call('SREM', reverseKey, tag)
+    if not remove then redis.call('SREM', reverseKey, tag) end
   end
 end
 
 if remove then
+  redis.call('DEL', reverseKey)
   redis.call('SREM', KEYS[2], key)
   if KEYS[2] ~= KEYS[3] then redis.call('SREM', KEYS[3], key) end
 else
@@ -143,9 +148,9 @@ export class RedisTagIndex implements CacheTagIndex {
   [VALIDATE_REDIS_TAG_INDEX_AUTHORITY](
     layers: readonly CacheLayer[],
     writeStrategy: CacheStackOptions['writeStrategy']
-  ): void {
+  ): boolean {
     const prefix = this.authoritativeValuePrefix
-    if (prefix === undefined) return
+    if (prefix === undefined) return false
     if (writeStrategy === 'write-behind') {
       throw new Error(
         'RedisTagIndex authoritative pruning does not support writeStrategy "write-behind". Use "write-through" or omit authoritativeValuePrefix.'
@@ -157,6 +162,14 @@ export class RedisTagIndex implements CacheTagIndex {
         'RedisTagIndex authoritative pruning requires a single RedisLayer with the same client and value prefix.'
       )
     }
+    return true
+  }
+
+  async [CLEAN_UP_CACHE_MISS](key: string): Promise<void> {
+    // A miss may be stale by the time we reach the shared index. Only prune
+    // when the same Redis operation can verify that the payload is still absent.
+    const prefix = this.authoritativeValuePrefix
+    if (prefix !== undefined) await this.retainIndexedKey(key, `${prefix}${key}`)
   }
 
   /**
@@ -242,9 +255,10 @@ export class RedisTagIndex implements CacheTagIndex {
     for (const tag of previousTags) {
       if (next.has(tag)) continue
       pipeline.srem(this.tagKeysKey(tag), key)
-      pipeline.srem(reverseKey, tag)
+      if (!remove) pipeline.srem(reverseKey, tag)
     }
     if (remove) {
+      pipeline.del(reverseKey)
       pipeline.srem(knownKey, key)
       if (this.knownKeysShards > 1) pipeline.srem(this.legacyKnownKeysKey(), key)
     } else {

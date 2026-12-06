@@ -154,6 +154,7 @@ describe('RedisTagIndex', () => {
         '+smembers',
         '+sadd',
         '+srem',
+        '+del',
         ...(allowEval ? ['+eval'] : [])
       )
       const client = redis.duplicate({ username, password: 'local-test-password', enableReadyCheck: false })
@@ -171,6 +172,38 @@ describe('RedisTagIndex', () => {
         await expect(index.tagsForKey('user:1')).resolves.toEqual([])
         await expect(index.keysForTag('common')).resolves.toEqual([])
         await expect(index.keysForTag('new')).resolves.toEqual([])
+      } finally {
+        client.disconnect()
+        await redis.acl('DELUSER', username)
+      }
+    }
+  )
+
+  realRedisTest.it(
+    'removes reverse keys with DEL when the ACL only permits SREM on forward and known sets',
+    async () => {
+      const redis = createTestRedis()
+      const username = 'tag-test-del-reverse'
+      const prefix = 'tags:acl-remove'
+      const unrestricted = new RedisTagIndex({ client: redis, prefix })
+      await unrestricted.track('k', ['one', 'two'])
+      await redis.acl(
+        'SETUSER',
+        username,
+        'reset',
+        'on',
+        '>local-test-password',
+        '+select',
+        `(+smembers +del ~${prefix}:key:*)`,
+        `(+srem ~${prefix}:tag:* ~${prefix}:keys ~${prefix}:keys:*)`
+      )
+      const client = redis.duplicate({ username, password: 'local-test-password', enableReadyCheck: false })
+      try {
+        await new RedisTagIndex({ client, prefix }).remove('k')
+        await expect(unrestricted.tagsForKey('k')).resolves.toEqual([])
+        await expect(unrestricted.keysForTag('one')).resolves.toEqual([])
+        await expect(unrestricted.keysForTag('two')).resolves.toEqual([])
+        await expect(unrestricted.keysForPrefix('k')).resolves.toEqual([])
       } finally {
         client.disconnect()
         await redis.acl('DELUSER', username)
@@ -457,6 +490,23 @@ describe('authoritative Redis index pruning', () => {
     }
   })
 
+  it('counts retained contended members and leaves live values intact when over the limit', async () => {
+    const redis = createTestRedis()
+    const index = new RedisTagIndex({ client: redis, prefix: 'limit:index', authoritativeValuePrefix: 'limit:values:' })
+    const layer = new RedisLayer({ client: redis, prefix: 'limit:values:' })
+    const cache = new CacheStack([layer], { tagIndex: index, invalidationMaxKeys: 1 })
+    await cache.set('live', 'value', { ttl: 60_000, tags: ['tag'] })
+    await index.track('contended', ['tag'])
+    const compare = vi.spyOn(redis, 'eval').mockResolvedValue('-1')
+    try {
+      await expect(cache.invalidateByTag('tag')).rejects.toThrow('Invalidation matched too many keys (2 > 1).')
+      await expect(layer.get('live')).resolves.toBe('value')
+      expect(compare).toHaveBeenCalledTimes(3)
+    } finally {
+      compare.mockRestore()
+    }
+  })
+
   it('does not prune a mapping when the payload existence probe fails', async () => {
     const redis = createTestRedis()
     const index = new RedisTagIndex({ client: redis, prefix: 'idx:incomplete', authoritativeValuePrefix: 'values:' })
@@ -547,4 +597,156 @@ it('allows write-behind with a Redis tag index that does not prune missing value
   const index = new RedisTagIndex({ client, prefix: 'idx' })
   const stack = new CacheStack([values], { tagIndex: index, writeStrategy: 'write-behind' })
   await stack.disconnect()
+})
+
+describe('Redis miss cleanup and sliding TTL', () => {
+  it.each([
+    ['get', false],
+    ['getEntry', false],
+    ['mget', false],
+    ['get', true],
+    ['getEntry', true],
+    ['mget', true]
+  ] as const)('preserves a write after a %s miss (authoritative: %s)', async (method, authoritative) => {
+    const redis = createTestRedis()
+    const prefix = 'miss:values:'
+    const layer = new RedisLayer({ client: redis, prefix })
+    const index = new RedisTagIndex({
+      client: redis,
+      prefix: 'miss:index',
+      ...(authoritative ? { authoritativeValuePrefix: prefix } : {})
+    })
+    const reader = new CacheStack([layer], { tagIndex: index })
+    const writerClient = redis.duplicate()
+    const writerLayer = new RedisLayer({ client: writerClient, prefix })
+    const writerIndex = new RedisTagIndex({
+      client: writerClient,
+      prefix: 'miss:index',
+      ...(authoritative ? { authoritativeValuePrefix: prefix } : {})
+    })
+    const writer = new CacheStack([writerLayer], { tagIndex: writerIndex })
+    const write = () => writer.set('k', 'new-value', { ttl: 60_000, tags: ['new-tag'] })
+
+    if (method === 'mget') {
+      const getMany = layer.getMany.bind(layer)
+      vi.spyOn(layer, 'getMany').mockImplementationOnce(async (keys) => {
+        const result = await getMany(keys)
+        await write()
+        return result
+      })
+      await expect(reader.mget([{ key: 'k' }])).resolves.toEqual([undefined])
+    } else {
+      const getEntry = layer.getEntry.bind(layer)
+      vi.spyOn(layer, 'getEntry').mockImplementationOnce(async (key) => {
+        const result = await getEntry(key)
+        await write()
+        return result
+      })
+      if (method === 'get') await expect(reader.get('k')).resolves.toBeUndefined()
+      else await expect(reader.getEntry('k')).resolves.toBeNull()
+    }
+
+    await expect(index.tagsForKey('k')).resolves.toEqual(['new-tag'])
+    await writer.invalidateByTag('new-tag')
+    await expect(writerLayer.get('k')).resolves.toBeNull()
+  })
+
+  it('cleans up a miss only if the authoritative value is still missing', async () => {
+    const redis = createTestRedis()
+    const index = new RedisTagIndex({ client: redis, prefix: 'miss:index', authoritativeValuePrefix: 'miss:values:' })
+    const layer = new RedisLayer({ client: redis, prefix: 'miss:values:' })
+    const cache = new CacheStack([layer], { tagIndex: index })
+    await cache.set('k', 'value', { ttl: 60_000, tags: ['tag'] })
+    await layer.delete('k')
+
+    await expect(cache.getEntry('k')).resolves.toBeNull()
+    await expect(index.tagsForKey('k')).resolves.toEqual([])
+    await expect(redis.smembers('miss:index:tag:tag')).resolves.toEqual([])
+  })
+
+  realRedisTest.it('does not recreate an expired payload after its tags are pruned', async () => {
+    const redis = createTestRedis()
+    const index = new RedisTagIndex({ client: redis, prefix: 'slide:index', authoritativeValuePrefix: 'slide:values:' })
+    const layer = new RedisLayer({
+      client: redis,
+      prefix: 'slide:values:',
+      compression: 'gzip',
+      compressionThreshold: 1
+    })
+    const cache = new CacheStack([layer], { tagIndex: index })
+    await cache.set('k', 'old-value', { ttl: 60_000, tags: ['old-tag'] })
+
+    const touch = index.touch.bind(index)
+    vi.spyOn(index, 'touch').mockImplementationOnce(async (key) => {
+      await touch(key)
+      await redis.pexpire('slide:values:k', 1)
+      await vi.waitFor(async () => expect(await redis.exists('slide:values:k')).toBe(0))
+      await expect(index.keysForTag('old-tag')).resolves.toEqual([])
+    })
+
+    await expect(cache.get('k', undefined, { slidingTtl: true })).resolves.toBe('old-value')
+    await expect(redis.exists('slide:values:k')).resolves.toBe(0)
+    await expect(index.tagsForKey('k')).resolves.toEqual([])
+  })
+
+  it('does not overwrite a newer tagged value when extending an earlier read', async () => {
+    const redis = createTestRedis()
+    const index = new RedisTagIndex({ client: redis, prefix: 'slide:index', authoritativeValuePrefix: 'slide:values:' })
+    const layer = new RedisLayer({ client: redis, prefix: 'slide:values:' })
+    const reader = new CacheStack([layer], { tagIndex: index })
+    const writer = new CacheStack([layer], { tagIndex: index })
+    await writer.set('k', 'old-value', { ttl: 60_000, tags: ['old-tag'] })
+
+    const touch = index.touch.bind(index)
+    vi.spyOn(index, 'touch').mockImplementationOnce(async (key) => {
+      await touch(key)
+      await writer.set('k', 'new-value', { ttl: 10_000, tags: ['new-tag'] })
+    })
+
+    await expect(reader.get('k', undefined, { slidingTtl: true })).resolves.toBe('old-value')
+    await expect(layer.get('k')).resolves.toBe('new-value')
+    expect(await redis.pttl('slide:values:k')).toBeLessThanOrEqual(10_000)
+    await writer.invalidateByTag('new-tag')
+    await expect(layer.get('k')).resolves.toBeNull()
+  })
+
+  realRedisTest.it('extends both the envelope and Redis TTL without changing tags on an unchanged hit', async () => {
+    const redis = createTestRedis()
+    const index = new RedisTagIndex({ client: redis, prefix: 'slide:index', authoritativeValuePrefix: 'slide:values:' })
+    const layer = new RedisLayer({
+      client: redis,
+      prefix: 'slide:values:',
+      compression: 'gzip',
+      compressionThreshold: 1
+    })
+    const cache = new CacheStack([layer], { tagIndex: index })
+    await cache.set('k', 'value', { ttl: 60_000, tags: ['tag'] })
+    const before = await layer.getEntry<{ freshUntil: number }>('k')
+    await redis.pexpire('slide:values:k', 15_000)
+    await new Promise((resolve) => setTimeout(resolve, 25))
+
+    await expect(cache.get('k', undefined, { slidingTtl: true })).resolves.toBe('value')
+    expect((await layer.getEntry<{ freshUntil: number }>('k'))?.freshUntil).toBeGreaterThan(before?.freshUntil ?? 0)
+    expect(await redis.pttl('slide:values:k')).toBeGreaterThan(50_000)
+    await expect(index.keysForTag('tag')).resolves.toEqual(['k'])
+  })
+
+  it('keeps the validated authoritative layer even if the caller later replaces its array entry', async () => {
+    const redis = createTestRedis()
+    const index = new RedisTagIndex({
+      client: redis,
+      prefix: 'topology:index',
+      authoritativeValuePrefix: 'topology:values:'
+    })
+    const layer = new RedisLayer({ client: redis, prefix: 'topology:values:' })
+    const layers = [layer]
+    const cache = new CacheStack(layers, { tagIndex: index })
+    const unrelated = new RedisLayer({ client: redis, prefix: 'topology:unrelated:' })
+    layers[0] = unrelated
+
+    await cache.set('k', 'value', { ttl: 60_000, tags: ['tag'] })
+    await expect(layer.get('k')).resolves.toBe('value')
+    await expect(unrelated.get('k')).resolves.toBeNull()
+    await expect(index.keysForTag('tag')).resolves.toEqual(['k'])
+  })
 })

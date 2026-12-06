@@ -381,7 +381,7 @@ await cache.set('user:123', userData)
 
 ### Write-Behind
 
-Do not combine write-behind with [Redis tag pruning](/docs/api#prune-expired-redis-tag-members) (`RedisTagIndex.authoritativeValuePrefix`). Use write-through for pruning, or leave the prefix option unset to keep write-behind without pruning.
+Do not combine write-behind with [Redis tag pruning](/docs/api#prune-expired-redis-tag-members) (`RedisTagIndex.authoritativeValuePrefix`). Use write-through for pruning, or leave the prefix option unset to keep write-behind without pruning. With pruning enabled, sliding TTL only extends the Redis value actually read; it cannot restore an expired or replaced value.
 
 Queue writes and flush them in batches:
 
