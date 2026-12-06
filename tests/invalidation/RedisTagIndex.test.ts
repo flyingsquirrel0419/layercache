@@ -646,6 +646,44 @@ it('rejects write-behind when Redis tag pruning is enabled', () => {
   )
 })
 
+it.each(['set', 'mset'] as const)(
+  'keeps authoritative pruning write-through for %s after options change',
+  async (method) => {
+    const client = createTestRedis()
+    const prefix = `v:strategy:${method}:`
+    const values = new RedisLayer({ client, prefix })
+    const index = new RedisTagIndex({
+      client,
+      prefix: `idx:strategy:${method}`,
+      authoritativeValuePrefix: prefix,
+      knownKeysShards: 1
+    })
+    const options: ConstructorParameters<typeof CacheStack>[1] = {
+      tagIndex: index,
+      writeStrategy: 'write-through',
+      writeBehind: { batchSize: 2 }
+    }
+    const stack = new CacheStack([values], options)
+    try {
+      const put = (key: string, tags?: string[]) =>
+        method === 'set'
+          ? stack.set(key, key, { ttl: 60_000, tags })
+          : stack.mset([{ key, value: key, options: { ttl: 60_000, tags } }])
+      options.writeStrategy = 'write-behind'
+      await put('first', ['test-tag'])
+      const pruning = await index.pruneMissingKeys()
+      await put('second')
+      await expect(values.get('first')).resolves.not.toBeNull()
+      await stack.invalidateByTag('test-tag')
+      await expect(values.get('first')).resolves.toBeNull()
+      await expect(values.get('second')).resolves.not.toBeNull()
+      expect(pruning).toMatchObject({ scanned: 1, missing: 0 })
+    } finally {
+      await stack.disconnect()
+    }
+  }
+)
+
 it('allows write-behind with a Redis tag index that does not prune missing values', async () => {
   const client = createTestRedis()
   const values = new RedisLayer({ client, prefix: 'v:' })

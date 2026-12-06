@@ -161,6 +161,7 @@ export class CacheStack extends EventEmitter {
   private unsubscribeInvalidation?: () => Promise<void> | void
   private readonly logger: CacheLogger
   private readonly tagIndex: CacheTagIndex
+  private readonly authoritativeRedisPruning: boolean
   private readonly keyDiscovery: CacheKeyDiscovery
   private readonly fetchRateLimiter = new FetchRateLimiter()
   private readonly snapshotSerializer = new JsonSerializer()
@@ -193,6 +194,7 @@ export class CacheStack extends EventEmitter {
 
     this.validateConfiguration()
     const authoritativeRedis = validateRedisTagIndexAuthority(options.tagIndex, layers, options.writeStrategy)
+    this.authoritativeRedisPruning = authoritativeRedis
     if (authoritativeRedis) this.layers = [...layers]
 
     const maxProfileEntries = options.maxProfileEntries ?? DEFAULT_MAX_PROFILE_ENTRIES
@@ -1631,7 +1633,8 @@ export class CacheStack extends EventEmitter {
   }
 
   private shouldWriteBehind(layer: CacheLayer): boolean {
-    return this.options.writeStrategy === 'write-behind' && !layer.isLocal
+    // The caller’s live options must not invalidate the pruning contract.
+    return !this.authoritativeRedisPruning && this.options.writeStrategy === 'write-behind' && !layer.isLocal
   }
 
   private async enqueueWriteBehind(operation: () => Promise<void>): Promise<void> {
