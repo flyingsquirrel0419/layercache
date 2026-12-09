@@ -7,9 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Allow disabling the legacy unlocked retry of an origin error with `gracefulDegradation.retryOriginOnSingleFlightError: false`, while keeping fallback for coordinator acquisition failures.
+
+- Add opt-in RedisTagIndex cleanup for a single authoritative Redis store: skip and prune missing payloads during lookup, and sweep cold shards page by page. Requires write-through. CacheStack rejects write-behind at construction and keeps writes synchronous with Redis even if the caller later changes the options object. The API reference lists the Redis permissions required for lookups and sweeps. The stored index layout is unchanged. (#140, #142)
+
 ### Fixed
 
 - Run the CLI when invoked through the npm-installed `layercache` binary. `--help` and `-h` print usage without connecting to Redis. (#130)
+- Preserve unchanged Redis tag memberships during retags and reconcile concurrent index updates atomically when scripting is allowed. On Redis 7.0, accounts without `TYPE` access now use the non-atomic fallback before any script writes. This does not make cache value writes and tag registration atomic. (#141)
+- Keep tag metadata when a cache read fails or is skipped. In authoritative Redis mode, successful origin responses still return when indexing fails under graceful degradation. (#142)
+- Preserve concurrent tag registrations on detected retag and delete conflicts. Authoritative deletes check that the value is still absent before removing index entries. (#142)
+- Migrate fallback serializer values only when the Redis payload still matches, preserving its existing TTL. (#142)
+- Preserve existing scoped Redis permissions for full tag removal and retagging. Reverse keys use `DEL` and, for retags, `SADD`; `SREM` is only needed on forward and known-key sets. (#142)
+- Under graceful degradation, Redis errors during automatic miss cleanup no longer block origin fetches. Explicit lookups still surface errors; pruning checks index key types before changing memberships so malformed entries can be retried. (#142)
+- Enforce Redis pruning topology rules when apps mix the installed ESM and CommonJS builds. Sliding reads conditionally remove corrupt data without deleting a concurrent replacement. (#142)
+- Do not drop a newer tag registration on a cache miss. Authoritative pruning checks for an absent payload atomically; without pruning, a read miss leaves the shared index alone. Workloads that revisit expired keys may retain more tag and key-index metadata in Redis than before; cached value TTLs are unchanged. (#142)
+- In authoritative pruning mode, extend a sliding Redis TTL only when the exact payload read is still present, so an expired or replaced value is not restored without its tags. (#142)
 
 - Let new requests recover after the first caller times out on a stuck fetch. Existing callers keep their own deadlines, and a late result cannot overwrite fresh cache data. (#133, #139)
 - Stop waiting on a timed-out background refresh without cancelling a shared fetch that a foreground request still needs. (#134, #139)

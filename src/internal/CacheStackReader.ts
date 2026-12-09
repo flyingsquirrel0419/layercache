@@ -31,6 +31,7 @@ import type { FailureBackoff } from './FailureBackoff'
 import type { FetchRateLimiter } from './FetchRateLimiter'
 import { FetchRateLimitError } from './FetchRateLimiter'
 import type { MetricsCollector } from './MetricsCollector'
+import { type SlidingRead, cleanUpCacheMiss, readForSlidingTtl } from './RedisTagIndexAuthority'
 import { isStoredValueEnvelope, remainingStoredTtlMs, resolveStoredValue } from './StoredValue'
 import type { TtlResolver } from './TtlResolver'
 
@@ -55,6 +56,7 @@ type ReadHit<T> =
       state: 'fresh' | 'stale-while-revalidate' | 'stale-if-error'
       layerIndex: number
       layerName: string
+      extendRedisTtl?: SlidingRead['extend']
     }
   | { found: false; value: undefined; stored: null; state: 'miss' }
 
@@ -75,6 +77,7 @@ interface EvictionSnapshot {
 interface CacheStackReaderOptions {
   // Direct service objects
   layers: CacheLayer[]
+  authoritativeRedis?: boolean
   metricsCollector: MetricsCollector
   maintenance: CacheStackMaintenance
   tagIndex: CacheTagIndex
@@ -115,6 +118,7 @@ interface CacheStackReaderOptions {
   withTimeout: <T>(promise: Promise<T>, timeoutMs: number, createError: () => Error) => Promise<T>
   isDisconnecting: () => boolean
   isGracefulDegradationEnabled: () => boolean
+  retryOriginOnSingleFlightError: boolean
   scheduleBackgroundRefreshDispatch: <T>(
     key: string,
     fetcher: CacheFetcher<T>,
@@ -242,8 +246,26 @@ export class CacheStackReader {
     }
   }
 
-  async readLayerEntry(layer: CacheLayer, key: string): Promise<unknown | null> {
+  async cleanUpReadMiss(key: string): Promise<void> {
+    if (!this.options.authoritativeRedis) {
+      await cleanUpCacheMiss(this.options.tagIndex, key)
+      return
+    }
+
+    const layer = this.options.layers[0]
+    // The value layer and index share a client. Do not immediately repeat a
+    // failed read against that Redis connection when degradation is active.
+    if (!layer || this.options.shouldSkipLayer(layer)) return
+    try {
+      await cleanUpCacheMiss(this.options.tagIndex, key)
+    } catch (error) {
+      await this.options.handleLayerFailure(layer, 'miss-index-cleanup', error)
+    }
+  }
+
+  async readLayerEntry(layer: CacheLayer, key: string, onUncertain?: () => void): Promise<unknown | null> {
     if (this.options.shouldSkipLayer(layer)) {
+      onUncertain?.()
       return null
     }
 
@@ -251,6 +273,7 @@ export class CacheStackReader {
       try {
         return await layer.getEntry(key)
       } catch (error) {
+        onUncertain?.()
         return this.options.handleLayerFailure(layer, 'read', error)
       }
     }
@@ -258,6 +281,7 @@ export class CacheStackReader {
     try {
       return await layer.get(key)
     } catch (error) {
+      onUncertain?.()
       return this.options.handleLayerFailure(layer, 'read', error)
     }
   }
@@ -345,12 +369,25 @@ export class CacheStackReader {
       keyEpoch: this.options.maintenance.currentKeyEpoch(key)
     }
     let sawRetainableValue = false
+    let uncertainRead = false
 
     for (let index = 0; index < this.options.layers.length; index += 1) {
       const layer = this.options.layers[index]
       if (!layer) continue
       const readStart = performance.now()
-      const stored = await this.readLayerEntry(layer, key)
+      const slidingRead =
+        this.options.authoritativeRedis && options?.slidingTtl && !this.options.shouldSkipLayer(layer)
+          ? await readForSlidingTtl(layer, key)?.catch(async (error): Promise<SlidingRead> => {
+              uncertainRead = true
+              await this.options.handleLayerFailure(layer, 'read', error)
+              return { stored: null }
+            })
+          : undefined
+      const stored = slidingRead
+        ? slidingRead.stored
+        : await this.readLayerEntry(layer, key, () => {
+            uncertainRead = true
+          })
       const readDuration = performance.now() - readStart
       this.options.metricsCollector.recordLatency(layer.name, readDuration)
       if (stored === null) {
@@ -385,12 +422,13 @@ export class CacheStackReader {
         stored,
         state: resolved.state,
         layerIndex: index,
-        layerName: layer.name
+        layerName: layer.name,
+        extendRedisTtl: slidingRead?.extend
       }
     }
 
-    if (!sawRetainableValue) {
-      await this.options.tagIndex.remove(key)
+    if (!sawRetainableValue && !uncertainRead) {
+      await this.cleanUpReadMiss(key)
     }
 
     this.options.logger.debug?.('miss', { key, mode })
@@ -428,6 +466,7 @@ export class CacheStackReader {
 
       let workerFailed = false
       let workerError: unknown
+      let originRejection: { error: unknown } | undefined
       let releaseFailedAfterWorker = false
       const { evictionBaseline, ...publicFetcherMetadata } = fetcherContext
       const populate: SingleFlightWorker<T> = async (lease) => {
@@ -440,7 +479,10 @@ export class CacheStackReader {
             keyEpoch,
             { ...publicFetcherMetadata, signal },
             lease,
-            evictionBaseline
+            evictionBaseline,
+            (error) => {
+              originRejection = { error }
+            }
           )
         } catch (error) {
           workerFailed = true
@@ -492,6 +534,9 @@ export class CacheStackReader {
             signal.aborted ||
             error instanceof CacheFailureBackoffError ||
             error instanceof EvictingFetcherError ||
+            (!this.options.retryOriginOnSingleFlightError &&
+              originRejection !== undefined &&
+              Object.is(error, originRejection.error)) ||
             ((backoffDuration !== undefined || releaseFailedAfterWorker) &&
               workerFailed &&
               Object.is(error, workerError)) ||
@@ -617,7 +662,8 @@ export class CacheStackReader {
     expectedKeyEpoch: number,
     fetcherContext: CacheFetcherContext<T>,
     lease?: CacheSingleFlightLease,
-    evictionBaseline?: { stored: unknown }
+    evictionBaseline?: { stored: unknown },
+    onOriginRejection?: (error: unknown) => void
   ): Promise<T | undefined> {
     const { signal } = fetcherContext
     signal.throwIfAborted()
@@ -658,6 +704,7 @@ export class CacheStackReader {
           return await fetcher(fetcherContext)
         } catch (error) {
           fetcherFailed = true
+          onOriginRejection?.(error)
           throw error
         }
       })
@@ -986,7 +1033,11 @@ export class CacheStackReader {
         }
 
         try {
-          await layer.set(key, plan.refreshedStored, plan.refreshedStoredTtl)
+          if (this.options.authoritativeRedis) {
+            await hit.extendRedisTtl?.(plan.refreshedStored, plan.refreshedStoredTtl)
+          } else {
+            await layer.set(key, plan.refreshedStored, plan.refreshedStoredTtl)
+          }
         } catch (error) {
           await this.options.handleLayerFailure(layer, 'sliding-ttl', error)
         }

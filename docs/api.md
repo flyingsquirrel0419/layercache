@@ -779,7 +779,7 @@ class MyCustomLayer implements CacheLayer {
 | `refreshAhead` | `number \| LayerTtlMap` | - | Global refresh-ahead threshold (milliseconds) |
 | `adaptiveTtl` | `boolean \| AdaptiveTtlOptions` | - | Auto-ramp TTLs for hot keys |
 | `circuitBreaker` | `CircuitBreakerOptions` | - | Per-fetcher failure tracking |
-| `gracefulDegradation` | `boolean \| { retryAfterMs: number }` | - | Skip failed layers temporarily |
+| `gracefulDegradation` | `boolean \| CacheDegradationOptions` | - | Skip failed layers temporarily and configure single-flight fallback |
 | `writePolicy` | `'strict' \| 'best-effort'` | `'strict'` | Write failure behavior |
 | `writeStrategy` | `'write-through' \| 'write-behind'` | `'write-through'` | Write batching strategy |
 | `writeBehind` | `WriteBehindOptions` | - | Batch size, flush interval, max queue |
@@ -795,7 +795,7 @@ class MyCustomLayer implements CacheLayer {
 | `snapshotBaseDir` | `string \| false` | `process.cwd()` | Base directory for file snapshots |
 | `snapshotMaxBytes` | `number \| false` | - | Max snapshot file size |
 | `snapshotMaxEntries` | `number \| false` | - | Max entries in a snapshot |
-| `invalidationMaxKeys` | `number \| false` | - | Safety limit for invalidation scans |
+| `invalidationMaxKeys` | `number \| false` | - | Safety limit for invalidation scans; retained contended keys count |
 | `maxProfileEntries` | `number` | `100000` | Max size before pruning internal maps |
 
 All single-key and bulk writes use the same per-key ordering boundary so stale cleanup cannot overtake newer data. When a `writeCoordination` limit is reached, the write rejects with `CacheWriteSaturationError`; treat it as backpressure or increase a limit only after sizing the expected burst.
@@ -1045,6 +1045,12 @@ new CacheStack([...], {
 })
 ```
 
+With distributed single-flight, graceful degradation preserves the legacy unlocked
+retry when the origin rejects. Set `gracefulDegradation: { retryOriginOnSingleFlightError: false }`
+to skip that retry when the coordinator propagates the original origin rejection.
+This does not disable fallback when Redis fails to acquire a lock, or change existing
+failure backoff and stale-value handling.
+
 ### Circuit Breaker
 
 ```ts
@@ -1228,6 +1234,86 @@ const tagIndex = new RedisTagIndex({
 
 new CacheStack([...], { tagIndex })
 ```
+
+RedisTagIndex updates the forward and reverse membership sets atomically
+on its standalone or Sentinel-backed Redis server when the client may run
+`EVAL` and its `TYPE`, `SMEMBERS`, `SADD`, `SREM`, and `DEL` commands.
+Clients explicitly denied `EVAL` or its read-only `TYPE` preflight use a
+non-atomic update that preserves unchanged forward memberships. Full removal
+and retagging use `DEL` on the reverse key; retagging rebuilds it with
+`SADD`, so neither needs `SREM` on reverse keys. When a scripted retag
+detects an intervening index update, its retry keeps the current and requested
+tags rather than dropping the concurrent writer's tags. This may retain an
+extra tag until the next uncontended retag. For a cache delete without
+authoritative pruning, a detected conflict leaves the newer index intact
+instead of retrying removal. Without scripting, concurrent updates are still
+not atomic. Upgrade all writers sharing the index; no key migration is required.
+
+Without authoritative pruning, a cache read miss leaves Redis index metadata
+alone because it cannot distinguish expiration from a concurrent write or a
+temporary read failure. Entries may remain indexed after expiry; use explicit
+deletion or invalidation to remove them, or enable pruning where supported.
+
+The cache value and tag membership are separate operations: an invalidation
+that overlaps a tagged write can still miss a value whose tags have not been
+registered yet. For a write-through operation, awaiting successful tag
+registration before invalidating avoids this particular window. Deferred writes
+and competing processes require separate coordination. Use an external
+serialization policy if invalidation must exclude overlapping writers.
+
+Fallback serializer migration compares the stored bytes before rewriting and preserves the existing Redis TTL. If the bytes have changed, the key is gone, or scripting is not permitted, the original read result is still returned without rewriting the stored value.
+
+#### Prune Expired Redis Tag Members
+
+Opt in only when a **single RedisLayer is the authoritative value store** and the index uses the **same ioredis client instance** as the layer (standalone Redis or Sentinel primary). Specify an explicit, nonempty index prefix and the exact nonempty prefix configured on the RedisLayer. Use disjoint prefixes. Use the default `write-through` strategy. CacheStack rejects `write-behind`, multiple layers, or a mismatched client or value prefix. A stack with pruning enabled stays in write-through mode even if the caller later changes the supplied options object.
+
+With write-behind, a lookup or sweep could remove a fresh tag while its value is still queued. If you need deferred writes, leave `authoritativeValuePrefix` unset; ordinary tag invalidation remains available without pruning.
+
+Example with write-through:
+
+```ts
+import { CacheStack, RedisLayer, RedisTagIndex } from 'layercache'
+
+const values = new RedisLayer({ client: redis, prefix: 'myapp:values:', ttl: 60_000 })
+const tagIndex = new RedisTagIndex({
+  client: redis,
+  prefix: 'myapp:tags',
+  authoritativeValuePrefix: 'myapp:values:'
+})
+const cache = new CacheStack([values], { tagIndex })
+```
+
+Tag, prefix and pattern lookups exclude members successfully pruned before counting matches. The initial existence probes are pipelined by scan page; each missing result then needs a separate index check. Redis rechecks payload existence atomically with index removal on lookups, sweeps, confirmed cache misses, and after cache deletes. If a replacement payload is already present, its index entries are retained. Entries with a retained payload, including stale values and keys with no TTL, stay indexed.
+
+A contended member whose tags cannot be verified after retries stays indexed and counts toward `invalidationMaxKeys`. If it takes the result over the limit, invalidation fails before deleting any matching value. A sweep is not a consistent snapshot.
+
+With `slidingTtl`, Redis compares the exact bytes read, not the identity of the key or its previous TTL. If the value is absent or has different bytes at extension time, the hit can still be returned, but no write-back occurs. A key restored with identical bytes can still receive the extension. Sliding reads remove an undecodable payload only when those same bytes are still present.
+
+With `gracefulDegradation`, failed or skipped cache reads are not treated as evidence that index entries are stale. An automatic miss-cleanup error on the authoritative Redis store is reported without blocking the origin fetch. If the shared layer is already degraded, the fetched value is returned without writing or indexing it. A failed index update after an origin write does not reject the fetched result; LayerCache attempts to discard only the payload from that write. If Redis also rejects cleanup, the payload can remain until explicitly removed or its TTL (if set) expires. Explicit writes, tag lookups, and sweeps still surface index failures.
+
+**Redis permissions for pruning.** Allow both the value and index prefixes for the shared Redis account. Redis checks the key arguments to `EVAL` before running the script; read-only key access for the value prefix can be rejected (verified on Redis 7.0). Keep key access limited to the two prefixes rather than granting access to the whole database. In addition to the RedisLayer and regular tag-index permissions, allow:
+
+| Where | Redis commands |
+|---|---|
+| Lookup and sweep | `SSCAN`, `EXISTS`, `SMEMBERS`, `EVAL` |
+| Inside the pruning script | `EXISTS`, `SCARD`, `SISMEMBER`, `TYPE`, `SREM`, `DEL` |
+| Inside the sliding TTL and corrupt-value cleanup scripts (only when used) | `GET`, `SET`, `DEL` on the value prefix |
+
+Allowing `EVAL` does not grant permission to its commands. The pruning script only reads the value key; its `SREM` and `DEL` act on index keys. It checks the set types and, when available, Redis command permissions before mutating any index keys. The restricted-permission fallback for tag updates does not apply to pruning or conditional sliding TTL. If the Redis account cannot run these commands, leave `authoritativeValuePrefix` unset.
+
+Read-driven pruning does not visit cold shards. For those, schedule one page per maintenance tick and pass the returned cursor to the next tick until it is null. The default argument starts a new pass; Redis SCAN COUNT is a hint and the number scanned can vary. Changing the configured shard count invalidates saved cursors.
+
+```ts
+let cursor: string | null = null
+
+async function pruneTagIndexPage() {
+  const page = await tagIndex.pruneMissingKeys(cursor ?? undefined)
+  cursor = page.cursor
+  return page // { cursor, scanned, missing }
+}
+```
+
+Do not use this mode if values can survive independently in Memory, Disk, Cluster, another Redis database or a different client key-prefix namespace. All writers must use compatible payload-first tag tracking with the same data location; this mode does not support writers that reserve a tag before writing the corresponding payload. A Redis miss in those topologies does not prove an entry is gone. No migration or Redis 8 requirement is introduced.
 
 ---
 
