@@ -1301,7 +1301,9 @@ With `gracefulDegradation`, failed or skipped cache reads are not treated as evi
 
 Allowing `EVAL` does not grant permission to its commands. The pruning script only reads the value key; its `SREM` and `DEL` act on index keys. It checks the set types and, when available, Redis command permissions before mutating any index keys. The restricted-permission fallback for tag updates does not apply to pruning or conditional sliding TTL. If the Redis account cannot run these commands, leave `authoritativeValuePrefix` unset.
 
-Read-driven pruning does not visit cold shards. For those, schedule one page per maintenance tick and pass the returned cursor to the next tick until it is null. The default argument starts a new pass; Redis SCAN COUNT is a hint and the number scanned can vary. Changing the configured shard count invalidates saved cursors.
+Read-driven pruning does not visit cold shards. For those, schedule one page per maintenance tick and pass the returned cursor to the next tick until it is null. The default argument starts a new pass; Redis SCAN COUNT is a hint and the number scanned can vary. Reset saved cursors when either shard count changes.
+
+For a shard-count reduction, set `previousKnownKeysShards` to the old count (for example, `knownKeysShards: 2, previousKnownKeysShards: 3`). Prefix and pattern lookups and pruning sweeps still visit the old numbered shards, while writes use the new layout. Keep this setting while older writers or live entries depend on the retired shards. This does not require database-wide `SCAN`.
 
 ```ts
 let cursor: string | null = null

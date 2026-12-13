@@ -324,7 +324,8 @@ await cache.invalidateByTag('user:123')
 | `client` | `Redis` | - | Redis client |
 | `prefix` | `string` | `'layercache:tag-index'` | Key prefix for index |
 | `scanCount` | `number` | `100` | SSCAN batch size |
-| `knownKeysShards` | `number` | `16` | Number of shards for known keys |
+| `knownKeysShards` | `number` | `16` | Number of shards for new known-key writes |
+| `previousKnownKeysShards` | `number` | unset | During a shrink, also scan numbered shards from the previous layout. Must exceed `knownKeysShards` and be at most 65,536. |
 
 ### Redis Key Structure
 
@@ -366,6 +367,8 @@ const tagIndex = new RedisTagIndex({
 ```
 
 ### Migrating Legacy Known Keys
+
+When shrinking an existing sharded index, set both counts, for example `knownKeysShards: 2, previousKnownKeysShards: 3`. Prefix lookups, pattern lookups and authoritative pruning sweeps keep visiting the old numbered shards. This also works when the new count is one and new entries use the unnumbered set. If several previous layouts still have entries, use the largest of those counts. Keep the option configured until no older writer or live entry depends on retired sets. Restart any saved sweep cursor after changing either count. The tag index does not require Redis `SCAN` permission for this transition.
 
 Older deployments may have a single known-key set at `&lt;prefix&gt;:keys`. Current RedisTagIndex reads that set for compatibility and logs a warning when it exists, but migration avoids repeated fallback scans:
 
