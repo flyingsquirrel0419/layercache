@@ -6,10 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
-- Add optional atomic Redis value and tag writes for authoritative standalone/Sentinel write-through caches on Redis 7+, covering origin fills, `set`, and each `mset` entry. (#141)
-
 
 ### Added
+
+- Add optional atomic Redis value and tag writes for authoritative standalone/Sentinel write-through caches on Redis 7+, covering origin fills, `set`, and each `mset` entry. (#141)
 
 - Allow disabling the legacy unlocked retry of an origin error with `gracefulDegradation.retryOriginOnSingleFlightError: false`, while keeping fallback for coordinator acquisition failures.
 
@@ -17,8 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Count and announce only acknowledged, current atomic Redis writes. The first failed entry stops an atomic batch without rolling back earlier commits. (#143)
 - Run the CLI when invoked through the npm-installed `layercache` binary. `--help` and `-h` print usage without connecting to Redis. (#130)
-- Preserve unchanged Redis tag memberships during retags and reconcile concurrent index updates atomically when scripting is allowed. On Redis 7.0, accounts without `TYPE` access now use the non-atomic fallback before any script writes. This does not make cache value writes and tag registration atomic. (#141)
+- Preserve unchanged Redis tag memberships during retags and reconcile concurrent index updates atomically when scripting is allowed. On Redis 7.0, accounts without `TYPE` access now use the non-atomic fallback before any script writes. This retag reconciliation does not itself make cache value writes and tag registration atomic. Use the separate opt-in atomic write mode where supported. (#141)
 - Keep tag metadata when a cache read fails or is skipped. In authoritative Redis mode, successful origin responses still return when indexing fails under graceful degradation. (#142)
 - Preserve concurrent tag registrations on detected retag and delete conflicts. Authoritative deletes check that the value is still absent before removing index entries. (#142)
 - Migrate fallback serializer values only when the Redis payload still matches, preserving its existing TTL. (#142)

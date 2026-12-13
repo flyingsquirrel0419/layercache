@@ -215,7 +215,16 @@ await cache.set('user:123', user, { ttl: 120_000, tags: ['user'] })
 
 #### `cache.mset<T>(entries): Promise<void>`
 
-Concurrent multi-key write.
+Writes multiple cache entries. By default the cache uses each layer’s bulk-write path when available.
+
+With `RedisTagIndex.atomicValueWrites: true`, entries are written in input order, including duplicate keys. Each entry commits separately. For example, if the second of three entries fails, the first can remain stored and the third is not attempted:
+
+| Setting | Result |
+|---|---|
+| Graceful degradation off | The promise rejects with the write error. Earlier confirmed entries are not rolled back. |
+| Graceful degradation on | The promise can resolve after a partial batch. Use the cache error event or metrics to detect degradation; resolution does not prove that every entry was stored. |
+
+Only writes acknowledged by Redis and still current emit a `set` event, increment the successful-write count, or broadcast write invalidation. A timed-out Redis command can still commit later, with its tags, without a success notification from the original call.
 
 #### `cache.delete(key, options?): Promise<void>`
 
@@ -1321,7 +1330,7 @@ Allowing `EVAL` does not grant permission to its commands. The pruning script on
 
 Read-driven pruning does not visit cold shards. For those, schedule one page per maintenance tick and pass the returned cursor to the next tick until it is null. The default argument starts a new pass; Redis SCAN COUNT is a hint and the number scanned can vary. Reset saved cursors when either shard count changes.
 
-For a shard-count reduction, set `previousKnownKeysShards` to the old count (for example, `knownKeysShards: 2, previousKnownKeysShards: 3`). Prefix and pattern lookups and pruning sweeps still visit the old numbered shards, while writes use the new layout. Keep this setting while older writers or live entries depend on the retired shards. This does not require database-wide `SCAN`.
+For a shard-count reduction, set `previousKnownKeysShards` to the old count (for example, `knownKeysShards: 2, previousKnownKeysShards: 3`). Prefix and pattern lookups and pruning sweeps still visit the old numbered shards, while writes use the new layout. Keep this setting while older writers or live entries depend on the retired shards. This does not require database-wide `SCAN`. Coordinate the change across writers. A completed sweep does not migrate live entries or entries without a TTL. Keep transition reads enabled until those entries are gone or have been repopulated under the new layout.
 
 ```ts
 let cursor: string | null = null

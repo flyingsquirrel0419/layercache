@@ -366,9 +366,26 @@ const tagIndex = new RedisTagIndex({
 // Reduces contention on SSCAN/SADD operations
 ```
 
-### Migrating Legacy Known Keys
+### Shrinking an Existing Index
 
-When shrinking an existing sharded index, set both counts, for example `knownKeysShards: 2, previousKnownKeysShards: 3`. Prefix lookups, pattern lookups and authoritative pruning sweeps keep visiting the old numbered shards. This also works when the new count is one and new entries use the unnumbered set. If several previous layouts still have entries, use the largest of those counts. Keep the option configured until no older writer or live entry depends on retired sets. Restart any saved sweep cursor after changing either count. The tag index does not require Redis `SCAN` permission for this transition.
+To reduce from three shards to two without dropping keys from prefix and pattern operations, keep the same Redis client and index prefix and configure both counts:
+
+```ts
+const tagIndex = new RedisTagIndex({
+  client: redis,
+  prefix: 'myapp:tag-index',
+  knownKeysShards: 2,
+  previousKnownKeysShards: 3
+})
+```
+
+1. Upgrade all processes that share the index and coordinate the configuration change. Any process still using the old count can continue writing to retired sets.
+2. Restart any saved pruning cursor. New writes use the new layout, while prefix and pattern lookups and authoritative pruning still visit the retired sets. No database-wide `SCAN` or additional Redis permission is needed.
+3. Keep `previousKnownKeysShards` set until old writers are gone and no live entries depend on the retired sets. Authoritative pruning removes expired entries, not live ones. A completed sweep does not mean keys without a TTL have moved: keep transition reads enabled or invalidate and repopulate those entries before removing the setting.
+
+This also works when the new count is one: writes use the unnumbered set, and reads still cover the old numbered sets. If multiple previous layouts are still in use, specify the largest previous count.
+
+### Migrating a Legacy Unnumbered Set
 
 Older deployments may have a single known-key set at `&lt;prefix&gt;:keys`. Current RedisTagIndex reads that set for compatibility and logs a warning when it exists, but migration avoids repeated fallback scans:
 
