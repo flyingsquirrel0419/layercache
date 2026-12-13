@@ -1206,6 +1206,21 @@ Opt in only when a **single RedisLayer is the authoritative value store** and th
 
 With write-behind, a lookup or sweep could remove a fresh tag while its value is still queued. If you need deferred writes, leave `authoritativeValuePrefix` unset; ordinary tag invalidation remains available without pruning.
 
+To commit a cache value and its tag memberships together, add `atomicValueWrites: true` to
+`RedisTagIndex` alongside `authoritativeValuePrefix`. This is opt-in, requires Redis 7 or later,
+and keeps the same single-layer standalone or Sentinel write-through requirements. The
+client needs `EVAL`, `TYPE`, `SMEMBERS`, `SET`, `SADD`, `SREM`, and `DEL` on the
+corresponding value and index keys. Scripts denied by the backend do not fall back to a
+value-only write.
+
+This covers `CacheStack.set`, origin fills and refreshes, and each entry of `mset` separately
+(not the batch as a transaction). Omitted tags preserve existing memberships; an explicit
+empty tag list removes them. Direct Redis writes and snapshot import are not converted.
+Enable it on every writer that shares the index and value prefixes to avoid mixing atomic
+and legacy writers. This does not cancel queued Redis writes after a timeout; if an atomic write completes late,
+its value and tag memberships are applied together. It does not make whole-tag invalidation
+a transaction or protect Redis keys from independent eviction.
+
 Example with write-through:
 
 ```ts

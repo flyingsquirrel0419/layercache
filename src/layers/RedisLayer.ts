@@ -3,7 +3,13 @@ import { promisify } from 'node:util'
 import { brotliCompress, createBrotliDecompress, createGunzip, gzip } from 'node:zlib'
 import type { Cluster, Redis } from 'ioredis'
 import { type ConditionalCacheDelete, captureConditionalDelete } from '../internal/ConditionalCacheDelete'
-import { MATCH_REDIS_VALUE_LOCATION, READ_FOR_SLIDING_TTL, type SlidingRead } from '../internal/RedisTagIndexAuthority'
+import {
+  MATCH_REDIS_VALUE_LOCATION,
+  PREPARE_ATOMIC_REDIS_VALUE,
+  type PreparedRedisWrite,
+  READ_FOR_SLIDING_TTL,
+  type SlidingRead
+} from '../internal/RedisTagIndexAuthority'
 import { unwrapStoredValue } from '../internal/StoredValue'
 import { JsonSerializer } from '../serialization/JsonSerializer'
 import type { CacheLayer, CacheLayerEntryMutation, CacheLayerSetManyEntry, CacheSerializer } from '../types'
@@ -275,6 +281,16 @@ export class RedisLayer implements CacheLayer {
     }
 
     await this.runCommand(`mset(${entries.length})`, () => pipeline.exec())
+  }
+
+  async [PREPARE_ATOMIC_REDIS_VALUE](key: string, value: unknown, ttl = this.defaultTtl): Promise<PreparedRedisWrite> {
+    this.validateKey(key)
+    return {
+      valueKey: this.withPrefix(key),
+      payload: await this.encodePayload(this.primarySerializer().serialize(value)),
+      ttl,
+      runCommand: (operation, command) => this.runCommand(`${operation}(${this.displayKey(key)})`, command)
+    }
   }
 
   /**

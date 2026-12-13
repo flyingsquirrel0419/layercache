@@ -1,12 +1,14 @@
 import type { CacheLayer, CacheLayerSetManyEntry, CacheWriteOptions, LayerTtlMap } from '../types'
 import { createInstanceId } from './CacheKeySerialization'
 import type { CacheStackMaintenance } from './CacheStackMaintenance'
+import type { AtomicRedisWriter } from './RedisTagIndexAuthority'
 import { createStoredValueEnvelope, remainingStoredTtlMs } from './StoredValue'
 
 export type CacheWriteKind = 'value' | 'empty'
 
 interface CacheStackLayerWriterOptions {
   layers: CacheLayer[]
+  atomicRedisWriter?: AtomicRedisWriter
   maintenance: CacheStackMaintenance
   shouldSkipLayer: (layer: CacheLayer) => boolean
   shouldWriteBehind: (layer: CacheLayer) => boolean
@@ -76,7 +78,17 @@ export class CacheStackLayerWriter {
         const entry = this.buildLayerSetEntry(layer, key, kind, value, writeOptions, now, writeId)
         if (canStart?.() === false) return
         try {
-          await layer.set(entry.key, entry.value, entry.ttl)
+          if (this.options.atomicRedisWriter) {
+            await this.options.atomicRedisWriter(
+              entry.key,
+              entry.value,
+              entry.ttl,
+              writeOptions?.tags,
+              () => canStart?.() !== false && !this.options.maintenance.isWriteOutdated(key, clearEpoch, keyEpoch)
+            )
+          } else {
+            await layer.set(entry.key, entry.value, entry.ttl)
+          }
         } catch (error) {
           await this.options.handleLayerFailure(layer, 'write', error)
         }
@@ -132,6 +144,7 @@ export class CacheStackLayerWriter {
       entries.map((entry) => [entry.key, this.options.maintenance.currentKeyEpoch(entry.key)])
     )
     const entriesByLayer = new Map<CacheLayer, CacheLayerSetManyEntry[]>()
+    const tagsByEntry = new Map<CacheLayerSetManyEntry, readonly string[] | undefined>()
     const immediateOperations: Array<() => Promise<void>> = []
     const deferredOperations: Array<() => Promise<void>> = []
 
@@ -145,6 +158,7 @@ export class CacheStackLayerWriter {
         const layerEntry = this.buildLayerSetEntry(layer, entry.key, 'value', entry.value, entry.options, now, writeId)
         const bucket = entriesByLayer.get(layer) ?? []
         bucket.push(layerEntry)
+        if (this.options.atomicRedisWriter) tagsByEntry.set(layerEntry, entry.options?.tags)
         entriesByLayer.set(layer, bucket)
       }
     }
@@ -161,7 +175,19 @@ export class CacheStackLayerWriter {
           return
         }
         try {
-          if (layer.setMany) {
+          const atomicWrite = this.options.atomicRedisWriter
+          if (atomicWrite) {
+            // Preserve order for duplicate keys and commit each value/tag pair independently.
+            for (const entry of activeEntries) {
+              await atomicWrite(
+                entry.key,
+                entry.value,
+                entry.ttl,
+                tagsByEntry.get(entry),
+                () => !this.options.maintenance.isWriteOutdated(entry.key, clearEpoch, entryEpochs.get(entry.key))
+              )
+            }
+          } else if (layer.setMany) {
             await layer.setMany(activeEntries)
           } else {
             await Promise.all(activeEntries.map((entry) => layer.set(entry.key, entry.value, entry.ttl)))

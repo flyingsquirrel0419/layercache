@@ -44,7 +44,11 @@ import { captureConditionalDelete, supportsConditionalDelete } from './internal/
 import { FailureBackoff } from './internal/FailureBackoff'
 import { FetchRateLimiter } from './internal/FetchRateLimiter'
 import { MetricsCollector } from './internal/MetricsCollector'
-import { removeAfterCacheDelete, validateRedisTagIndexAuthority } from './internal/RedisTagIndexAuthority'
+import {
+  connectAtomicRedisWriter,
+  removeAfterCacheDelete,
+  validateRedisTagIndexAuthority
+} from './internal/RedisTagIndexAuthority'
 import { isStoredValueEnvelope, resolveStoredValue } from './internal/StoredValue'
 import { TtlResolver } from './internal/TtlResolver'
 import { TagIndex } from './invalidation/TagIndex'
@@ -163,6 +167,7 @@ export class CacheStack extends EventEmitter {
   private readonly logger: CacheLogger
   private readonly tagIndex: CacheTagIndex
   private readonly authoritativeRedisPruning: boolean
+  private readonly atomicRedisWrites: boolean
   private readonly keyDiscovery: CacheKeyDiscovery
   private readonly fetchRateLimiter = new FetchRateLimiter()
   private readonly snapshotSerializer = new JsonSerializer()
@@ -247,8 +252,12 @@ export class CacheStack extends EventEmitter {
         await this.handleLayerFailure(layer, operation, error)
       }
     })
+    const atomicRedisWriter =
+      authoritativeRedis && this.layers[0] ? connectAtomicRedisWriter(this.tagIndex, this.layers[0]) : undefined
+    this.atomicRedisWrites = atomicRedisWriter !== undefined
     this.layerWriter = new CacheStackLayerWriter({
       layers: this.layers,
+      atomicRedisWriter,
       maintenance: this.maintenance,
       shouldSkipLayer: (layer) => this.shouldSkipLayer(layer),
       shouldWriteBehind: (layer) => this.shouldWriteBehind(layer),
@@ -1272,27 +1281,29 @@ export class CacheStack extends EventEmitter {
       return false
     }
     if (this.failureBackoff) await this.failureBackoff.clear(key)
-    try {
-      if (resolvedOptions?.tags) {
-        await this.tagIndex.track(key, resolvedOptions.tags)
-      } else {
-        await this.tagIndex.touch(key)
-      }
-    } catch (error) {
-      if (!forgivingLayer) throw error
-      // An index failure must not fail the origin result or evict a newer write.
-      if (supportsConditionalDelete(forgivingLayer)) {
-        try {
-          const captured = await forgivingLayer[captureConditionalDelete](key)
-          if (isStoredValueEnvelope(captured.stored) && captured.stored.writeId === writeId) {
-            await captured.deleteIfUnchanged()
-          }
-        } catch (cleanupError) {
-          await this.reportRecoverableLayerFailure(forgivingLayer, 'failed-origin-store-cleanup', cleanupError)
+    if (!this.atomicRedisWrites) {
+      try {
+        if (resolvedOptions?.tags) {
+          await this.tagIndex.track(key, resolvedOptions.tags)
+        } else {
+          await this.tagIndex.touch(key)
         }
+      } catch (error) {
+        if (!forgivingLayer) throw error
+        // An index failure must not fail the origin result or evict a newer write.
+        if (supportsConditionalDelete(forgivingLayer)) {
+          try {
+            const captured = await forgivingLayer[captureConditionalDelete](key)
+            if (isStoredValueEnvelope(captured.stored) && captured.stored.writeId === writeId) {
+              await captured.deleteIfUnchanged()
+            }
+          } catch (cleanupError) {
+            await this.reportRecoverableLayerFailure(forgivingLayer, 'failed-origin-store-cleanup', cleanupError)
+          }
+        }
+        await this.handleLayerFailure(forgivingLayer, 'origin-index-store', error)
+        return false
       }
-      await this.handleLayerFailure(forgivingLayer, 'origin-index-store', error)
-      return false
     }
 
     this.metricsCollector.increment('sets')
@@ -1328,10 +1339,12 @@ export class CacheStack extends EventEmitter {
       if (this.maintenance.isWriteOutdated(entry.key, clearEpoch, entryEpochs.get(entry.key))) {
         continue
       }
-      if (entry.options?.tags) {
-        await this.tagIndex.track(entry.key, entry.options.tags)
-      } else {
-        await this.tagIndex.touch(entry.key)
+      if (!this.atomicRedisWrites) {
+        if (entry.options?.tags) {
+          await this.tagIndex.track(entry.key, entry.options.tags)
+        } else {
+          await this.tagIndex.touch(entry.key)
+        }
       }
 
       this.metricsCollector.increment('sets')
