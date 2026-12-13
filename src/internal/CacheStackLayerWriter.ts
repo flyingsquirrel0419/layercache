@@ -52,10 +52,10 @@ export class CacheStackLayerWriter {
     kind: CacheWriteKind,
     value: unknown,
     writeOptions?: CacheWriteOptions,
-    fence?: CacheWriteFence
+    fence?: CacheWriteFence,
+    writeId = createInstanceId()
   ): Promise<boolean> {
     const now = Date.now()
-    const writeId = createInstanceId()
     const clearEpoch = fence?.clearEpoch ?? this.options.maintenance.currentClearEpoch()
     const keyEpoch = fence?.keyEpoch ?? this.options.maintenance.currentKeyEpoch(key)
     const canStart = fence?.canStart

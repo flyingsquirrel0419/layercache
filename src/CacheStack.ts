@@ -40,9 +40,11 @@ import {
   validateTtlPolicy
 } from './internal/CacheStackValidation'
 import { CircuitBreakerManager } from './internal/CircuitBreakerManager'
+import { captureConditionalDelete, supportsConditionalDelete } from './internal/ConditionalCacheDelete'
 import { FailureBackoff } from './internal/FailureBackoff'
 import { FetchRateLimiter } from './internal/FetchRateLimiter'
 import { MetricsCollector } from './internal/MetricsCollector'
+import { removeAfterCacheDelete, validateRedisTagIndexAuthority } from './internal/RedisTagIndexAuthority'
 import { isStoredValueEnvelope, resolveStoredValue } from './internal/StoredValue'
 import { TtlResolver } from './internal/TtlResolver'
 import { TagIndex } from './invalidation/TagIndex'
@@ -160,6 +162,7 @@ export class CacheStack extends EventEmitter {
   private unsubscribeInvalidation?: () => Promise<void> | void
   private readonly logger: CacheLogger
   private readonly tagIndex: CacheTagIndex
+  private readonly authoritativeRedisPruning: boolean
   private readonly keyDiscovery: CacheKeyDiscovery
   private readonly fetchRateLimiter = new FetchRateLimiter()
   private readonly snapshotSerializer = new JsonSerializer()
@@ -191,6 +194,9 @@ export class CacheStack extends EventEmitter {
     }
 
     this.validateConfiguration()
+    const authoritativeRedis = validateRedisTagIndexAuthority(options.tagIndex, layers, options.writeStrategy)
+    this.authoritativeRedisPruning = authoritativeRedis
+    if (authoritativeRedis) this.layers = [...layers]
 
     const maxProfileEntries = options.maxProfileEntries ?? DEFAULT_MAX_PROFILE_ENTRIES
     this.maintenance = new CacheStackMaintenance(options.writeCoordination)
@@ -296,6 +302,7 @@ export class CacheStack extends EventEmitter {
     })
     this.reader = new CacheStackReader({
       layers: this.layers,
+      authoritativeRedis,
       metricsCollector: this.metricsCollector,
       maintenance: this.maintenance,
       tagIndex: this.tagIndex,
@@ -310,7 +317,7 @@ export class CacheStack extends EventEmitter {
       emit: (event, data) => this.emit(event, data as never),
       emitError: (operation, context) => this.emitError(operation, context),
       formatError: (error) => this.formatError(error),
-      storeEntry: (key, kind, value, options, fence) => this.storeEntry(key, kind, value, options, fence),
+      storeEntry: (key, kind, value, options, fence) => this.storeEntry(key, kind, value, options, fence, true),
       evictEntry: (key, layers) => this.deletePreparedKey(key, layers),
       recordCircuitFailure: (key, breakerKey, options, error) =>
         this.recordCircuitFailure(key, breakerKey, options, error),
@@ -320,6 +327,9 @@ export class CacheStack extends EventEmitter {
       withTimeout: (promise, ms, createError) => this.withTimeout(promise, ms, createError),
       isDisconnecting: () => this.isDisconnecting,
       isGracefulDegradationEnabled: () => this.isGracefulDegradationEnabled(),
+      retryOriginOnSingleFlightError:
+        typeof options.gracefulDegradation !== 'object' ||
+        options.gracefulDegradation?.retryOriginOnSingleFlightError !== false,
       scheduleBackgroundRefreshDispatch: <T>(
         key: string,
         fetcher: CacheFetcher<T>,
@@ -381,15 +391,16 @@ export class CacheStack extends EventEmitter {
         keyEpoch: this.maintenance.currentKeyEpoch(normalizedKey)
       }
       let sawRetainableValue = false
+      let uncertainRead = false
 
       for (let index = 0; index < this.layers.length; index += 1) {
         const layer = this.layers[index]
-        if (!layer || this.shouldSkipLayer(layer)) {
-          continue
-        }
+        if (!layer) continue
 
         const readStart = performance.now()
-        const stored = await this.readLayerEntry(layer, normalizedKey)
+        const stored = await this.reader.readLayerEntry(layer, normalizedKey, () => {
+          uncertainRead = true
+        })
         this.metricsCollector.recordLatency(layer.name, performance.now() - readStart)
         if (stored === null) {
           this.metricsCollector.incrementLayer('missesByLayer', layer.name)
@@ -426,8 +437,8 @@ export class CacheStack extends EventEmitter {
         }
       }
 
-      if (!sawRetainableValue) {
-        await this.tagIndex.remove(normalizedKey)
+      if (!sawRetainableValue && !uncertainRead) {
+        await this.reader.cleanUpReadMiss(normalizedKey)
       }
       this.metricsCollector.increment('misses')
       this.logger.debug?.('miss', { key: normalizedKey, mode: 'getEntry' })
@@ -699,6 +710,7 @@ export class CacheStack extends EventEmitter {
 
       await this.awaitStartup('mget')
       const pending = new Set<string>()
+      const uncertainReads = new Set<string>()
       const indexesByKey = new Map<string, number[]>()
       const resultsByKey = new Map<string, T | undefined>()
       const readFences = new Map(
@@ -723,15 +735,30 @@ export class CacheStack extends EventEmitter {
 
       for (let layerIndex = 0; layerIndex < this.layers.length; layerIndex += 1) {
         const layer = this.layers[layerIndex]
-        if (!layer || this.shouldSkipLayer(layer)) continue
+        if (!layer) continue
         const keys = [...pending]
         if (keys.length === 0) {
           break
         }
 
+        if (this.shouldSkipLayer(layer)) {
+          for (const key of keys) uncertainReads.add(key)
+          continue
+        }
+
         const values = layer.getMany
-          ? await layer.getMany(keys)
-          : await Promise.all(keys.map((key) => this.reader.readLayerEntry(layer, key)))
+          ? await layer.getMany(keys).catch(async (error) => {
+              await this.handleLayerFailure(layer, 'read', error)
+              for (const key of keys) uncertainReads.add(key)
+              return keys.map(() => null)
+            })
+          : await Promise.all(
+              keys.map((key) =>
+                this.reader.readLayerEntry(layer, key, () => {
+                  uncertainReads.add(key)
+                })
+              )
+            )
 
         for (let offset = 0; offset < values.length; offset += 1) {
           const key = keys[offset]
@@ -763,7 +790,7 @@ export class CacheStack extends EventEmitter {
 
       if (pending.size > 0) {
         for (const key of pending) {
-          await this.tagIndex.remove(key)
+          if (!uncertainReads.has(key)) await this.reader.cleanUpReadMiss(key)
           this.metricsCollector.increment('misses', indexesByKey.get(key)?.length ?? 1)
         }
       }
@@ -1228,21 +1255,44 @@ export class CacheStack extends EventEmitter {
     kind: CacheWriteKind,
     value: unknown,
     options?: CacheWriteOptions,
-    fence?: CacheWriteFence
+    fence?: CacheWriteFence,
+    fromOrigin = false
   ): Promise<boolean> {
     const resolvedOptions = this.resolveContextOptions(key, kind, value, options)
     const clearEpoch = this.maintenance.currentClearEpoch()
     const keyEpoch = this.maintenance.currentKeyEpoch(key)
-    const committed = await this.layerWriter.writeAcrossLayers(key, kind, value, resolvedOptions, fence)
+    const forgivingLayer =
+      fromOrigin && this.authoritativeRedisPruning && this.isGracefulDegradationEnabled() ? this.layers[0] : undefined
+    if (forgivingLayer && this.shouldSkipLayer(forgivingLayer)) return false
+    const writeId = createInstanceId()
+    const committed = await this.layerWriter.writeAcrossLayers(key, kind, value, resolvedOptions, fence, writeId)
+    if (forgivingLayer && this.shouldSkipLayer(forgivingLayer)) return false
     if (!committed) return false
     if (this.maintenance.isWriteOutdated(key, clearEpoch, keyEpoch)) {
       return false
     }
     if (this.failureBackoff) await this.failureBackoff.clear(key)
-    if (resolvedOptions?.tags) {
-      await this.tagIndex.track(key, resolvedOptions.tags)
-    } else {
-      await this.tagIndex.touch(key)
+    try {
+      if (resolvedOptions?.tags) {
+        await this.tagIndex.track(key, resolvedOptions.tags)
+      } else {
+        await this.tagIndex.touch(key)
+      }
+    } catch (error) {
+      if (!forgivingLayer) throw error
+      // An index failure must not fail the origin result or evict a newer write.
+      if (supportsConditionalDelete(forgivingLayer)) {
+        try {
+          const captured = await forgivingLayer[captureConditionalDelete](key)
+          if (isStoredValueEnvelope(captured.stored) && captured.stored.writeId === writeId) {
+            await captured.deleteIfUnchanged()
+          }
+        } catch (cleanupError) {
+          await this.reportRecoverableLayerFailure(forgivingLayer, 'failed-origin-store-cleanup', cleanupError)
+        }
+      }
+      await this.handleLayerFailure(forgivingLayer, 'origin-index-store', error)
+      return false
     }
 
     this.metricsCollector.increment('sets')
@@ -1396,7 +1446,7 @@ export class CacheStack extends EventEmitter {
     await this.invalidation.deleteKeysFromLayers(layers, keys)
 
     for (const key of keys) {
-      await this.tagIndex.remove(key)
+      await removeAfterCacheDelete(this.tagIndex, key)
       this.ttlResolver.deleteProfile(key)
       this.circuitBreakerManager.delete(`key:${key}`)
     }
@@ -1420,7 +1470,7 @@ export class CacheStack extends EventEmitter {
         continue
       }
 
-      await this.tagIndex.remove(key)
+      await removeAfterCacheDelete(this.tagIndex, key)
       this.ttlResolver.deleteProfile(key)
       this.circuitBreakerManager.delete(`key:${key}`)
     }
@@ -1472,7 +1522,7 @@ export class CacheStack extends EventEmitter {
 
     if (message.operation !== 'write') {
       for (const key of keys) {
-        await this.tagIndex.remove(key)
+        await removeAfterCacheDelete(this.tagIndex, key)
         this.ttlResolver.deleteProfile(key)
         this.circuitBreakerManager.delete(`key:${key}`)
       }
@@ -1621,7 +1671,8 @@ export class CacheStack extends EventEmitter {
   }
 
   private shouldWriteBehind(layer: CacheLayer): boolean {
-    return this.options.writeStrategy === 'write-behind' && !layer.isLocal
+    // The caller’s live options must not invalidate the pruning contract.
+    return !this.authoritativeRedisPruning && this.options.writeStrategy === 'write-behind' && !layer.isLocal
   }
 
   private async enqueueWriteBehind(operation: () => Promise<void>): Promise<void> {
