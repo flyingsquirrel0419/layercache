@@ -1,6 +1,7 @@
 import { Cluster, type Redis } from 'ioredis'
 import { describe, expect, it, vi } from 'vitest'
 import { CacheStack } from '../../src/CacheStack'
+import { RedisFailureBackoffStore } from '../../src/backoff/RedisFailureBackoffStore'
 import { captureConditionalDelete } from '../../src/internal/ConditionalCacheDelete'
 import { READ_FOR_SLIDING_TTL } from '../../src/internal/RedisTagIndexAuthority'
 import { RedisTagIndex } from '../../src/invalidation/RedisTagIndex'
@@ -404,6 +405,11 @@ describe('RedisTagIndex', () => {
 
     await expect(index.keysForPrefix('user:')).resolves.toEqual([])
     expect(() => new RedisTagIndex({ client: redis, knownKeysShards: 0 })).toThrow(/positive integer/i)
+    for (const previousKnownKeysShards of [0, 2, 2.5, Number.NaN, 65_537]) {
+      expect(() => new RedisTagIndex({ client: redis, knownKeysShards: 2, previousKnownKeysShards })).toThrow(
+        /previousKnownKeysShards/
+      )
+    }
   })
 })
 
@@ -515,6 +521,64 @@ describe('authoritative Redis index pruning', () => {
     await expect(newIndex.keysForTag('shared')).resolves.toEqual(['k'])
     await expect(cache.get('k')).resolves.toBe('live')
     await expect(sweep()).resolves.toBe(0)
+  })
+
+  it.each([2, 1])('reads and sweeps retired shards when shrinking from three to %i', async (newCount) => {
+    const redis = createTestRedis()
+    const indexPrefix = `shrink:${newCount}:index`
+    const valuePrefix = `shrink:${newCount}:values:`
+    const layer = new RedisLayer({ client: redis, prefix: valuePrefix })
+    const oldIndex = new RedisTagIndex({ client: redis, prefix: indexPrefix, knownKeysShards: 3 })
+    const oldCache = new CacheStack([layer], { tagIndex: oldIndex })
+    // e and k hash to old shard 2; f hashes to old shard 0, retired when the new layout is unnumbered.
+    await oldCache.set('e', 'expired', { ttl: 60, tags: ['shared'] })
+    await oldCache.set('k', 'live', { tags: ['shared'] })
+    await oldCache.set('f', 'also live', { tags: ['other'] })
+    await vi.waitFor(async () => expect(await redis.pttl(`${valuePrefix}e`)).toBe(-2))
+    expect((await redis.smembers(`${indexPrefix}:keys:2`)).sort()).toEqual(['e', 'k'])
+
+    const newIndex = new RedisTagIndex({
+      client: redis,
+      prefix: indexPrefix,
+      knownKeysShards: newCount,
+      previousKnownKeysShards: 3,
+      authoritativeValuePrefix: valuePrefix,
+      scanCount: 1
+    })
+    const databaseScan = vi.spyOn(redis, 'scan')
+    const newCache = new CacheStack([layer], { tagIndex: newIndex })
+    await newCache.set('b', 'new', { tags: ['shared'] })
+    await expect(redis.smembers(newCount === 1 ? `${indexPrefix}:keys` : `${indexPrefix}:keys:0`)).resolves.toContain(
+      'b'
+    )
+    await expect(newIndex.keysForPrefix('k')).resolves.toEqual(['k'])
+    await expect(newIndex.matchPattern('k*')).resolves.toEqual(['k'])
+    await expect(newIndex.keysForPrefix('f')).resolves.toEqual(['f'])
+
+    const sweep = async () => {
+      let cursor: string | null = null
+      let missing = 0
+      let pages = 0
+      do {
+        const page = await newIndex.pruneMissingKeys(cursor ?? undefined)
+        cursor = page.cursor
+        missing += page.missing
+        expect(++pages).toBeLessThan(20)
+      } while (cursor !== null)
+      return missing
+    }
+    await expect(sweep()).resolves.toBe(1)
+    await expect(redis.smembers(`${indexPrefix}:keys:2`)).resolves.toEqual(['k'])
+    await expect(newIndex.tagsForKey('e')).resolves.toEqual([])
+    expect((await newIndex.keysForTag('shared')).sort()).toEqual(['b', 'k'])
+    await expect(sweep()).resolves.toBe(0)
+    expect(databaseScan).not.toHaveBeenCalled()
+
+    await newCache.invalidateByPattern('k*')
+    expect(await redis.exists(`${valuePrefix}k`)).toBe(0)
+    expect(await redis.exists(`${valuePrefix}f`)).toBe(1)
+    await expect(sweep()).resolves.toBe(1)
+    await expect(redis.smembers(`${indexPrefix}:keys:2`)).resolves.toEqual([])
   })
 
   it('preserves a payload rewritten after the preliminary lookup and before atomic pruning', async () => {
@@ -1189,6 +1253,63 @@ describe('atomic authoritative Redis value writes', () => {
     expect(() => new RedisTagIndex({ client: createTestRedis(), atomicValueWrites: true })).toThrow(
       'requires authoritativeValuePrefix'
     )
+  })
+
+  realRedisTest.it.each([
+    { graceful: true, duplicate: false },
+    { graceful: true, duplicate: true },
+    { graceful: false, duplicate: false }
+  ])('accounts for the acknowledged batch entries only ($graceful, $duplicate)', async ({ graceful, duplicate }) => {
+    const { client, layer, index, indexPrefix } = setup(`atomic-batch-${graceful}-${duplicate}`)
+    const publish = vi.fn(async () => {})
+    const bus = { publish, subscribe: async () => () => {} }
+    const failureBackoffStore = new RedisFailureBackoffStore({ client, prefix: `${indexPrefix}:backoff` })
+    const clear = vi.spyOn(failureBackoffStore, 'clear')
+    const stack = new CacheStack([layer], {
+      tagIndex: index,
+      gracefulDegradation: graceful,
+      invalidationBus: bus,
+      broadcastL1Invalidation: true,
+      failureBackoff: 10_000,
+      failureBackoffStore
+    })
+    const set = vi.fn()
+    stack.on('set', set)
+    stack.on('error', vi.fn())
+    await client.set(`${indexPrefix}:tag:broken`, 'not a set')
+    try {
+      const batch = stack.mset([
+        { key: 'first', value: 'saved', options: { tags: ['confirmed'] } },
+        { key: duplicate ? 'first' : 'second', value: 'failed', options: { tags: ['broken'] } },
+        { key: 'third', value: 'never attempted', options: { tags: ['confirmed'] } }
+      ])
+      if (graceful) {
+        await expect(batch).resolves.toBeUndefined()
+      } else {
+        await expect(batch).rejects.toThrow('WRONGTYPE')
+      }
+      await expect(layer.get('first')).resolves.toBe('saved')
+      await expect(layer.get('second')).resolves.toBeNull()
+      await expect(layer.get('third')).resolves.toBeNull()
+      await expect(index.keysForTag('confirmed')).resolves.toEqual(['first'])
+      expect(set).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ key: 'first', tags: ['confirmed'] }))
+      expect(stack.getMetrics().sets).toBe(1)
+      expect(clear).toHaveBeenCalledExactlyOnceWith('first')
+      expect(publish).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ scope: 'keys', keys: ['first'], operation: 'write' })
+      )
+
+      if (graceful) {
+        await stack.set('skipped-single', 'never attempted')
+        await expect(layer.get('skipped-single')).resolves.toBeNull()
+        expect(set).toHaveBeenCalledTimes(1)
+        expect(stack.getMetrics().sets).toBe(1)
+        expect(clear).toHaveBeenCalledTimes(1)
+        expect(publish).toHaveBeenCalledTimes(1)
+      }
+    } finally {
+      await stack.disconnect()
+    }
   })
 
   realRedisTest.it('keeps TTLs and exact tag semantics for set, mset and retag', async () => {

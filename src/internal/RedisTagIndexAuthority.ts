@@ -25,7 +25,7 @@ export type AtomicRedisWriter = (
   ttl: number | undefined,
   tags: readonly string[] | undefined,
   canStart?: () => boolean
-) => Promise<void>
+) => Promise<boolean>
 
 type WriteStrategy = CacheStackOptions['writeStrategy']
 

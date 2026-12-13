@@ -1277,7 +1277,10 @@ corresponding value and index keys. Scripts denied by the backend do not fall ba
 value-only write.
 
 This covers `CacheStack.set`, origin fills and refreshes, and each entry of `mset` separately
-(not the batch as a transaction). Omitted tags preserve existing memberships; an explicit
+(not the batch as a transaction). An entry failure stops the batch without rolling back
+previously committed entries. Only acknowledged entries that remain current count as
+successful writes or trigger write invalidation; with graceful degradation the call
+can resolve after a partial batch. Omitted tags preserve existing memberships; an explicit
 empty tag list removes them. Direct Redis writes and snapshot import are not converted.
 Enable it on every writer that shares the index and value prefixes to avoid mixing atomic
 and legacy writers. This does not cancel queued Redis writes after a timeout; if an atomic write completes late,
@@ -1316,7 +1319,9 @@ With `gracefulDegradation`, failed or skipped cache reads are not treated as evi
 
 Allowing `EVAL` does not grant permission to its commands. The pruning script only reads the value key; its `SREM` and `DEL` act on index keys. It checks the set types and, when available, Redis command permissions before mutating any index keys. The restricted-permission fallback for tag updates does not apply to pruning or conditional sliding TTL. If the Redis account cannot run these commands, leave `authoritativeValuePrefix` unset.
 
-Read-driven pruning does not visit cold shards. For those, schedule one page per maintenance tick and pass the returned cursor to the next tick until it is null. The default argument starts a new pass; Redis SCAN COUNT is a hint and the number scanned can vary. Changing the configured shard count invalidates saved cursors.
+Read-driven pruning does not visit cold shards. For those, schedule one page per maintenance tick and pass the returned cursor to the next tick until it is null. The default argument starts a new pass; Redis SCAN COUNT is a hint and the number scanned can vary. Reset saved cursors when either shard count changes.
+
+For a shard-count reduction, set `previousKnownKeysShards` to the old count (for example, `knownKeysShards: 2, previousKnownKeysShards: 3`). Prefix and pattern lookups and pruning sweeps still visit the old numbered shards, while writes use the new layout. Keep this setting while older writers or live entries depend on the retired shards. This does not require database-wide `SCAN`.
 
 ```ts
 let cursor: string | null = null

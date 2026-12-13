@@ -14,6 +14,7 @@ import { PatternMatcher } from './PatternMatcher'
 import { WRITE_VALUE_AND_TAGS } from './RedisAtomicValueWrite'
 
 const DEFAULT_KNOWN_KEYS_SHARDS = 16
+const MAX_TRANSITION_SHARDS = 65_536
 const MAX_MEMBERSHIP_ATTEMPTS = 8
 
 // The client supplies the entire key list, including forward sets from its
@@ -134,6 +135,8 @@ interface RedisTagIndexOptions {
   scanCount?: number
   /** Number of shards for known-key sets. Defaults to 16. */
   knownKeysShards?: number
+  /** During a shard-count reduction, also visit numbered shards from this previous count. */
+  previousKnownKeysShards?: number
   /** Optional logger for legacy index warnings. */
   logger?: CacheLogger
   /**
@@ -156,6 +159,7 @@ export class RedisTagIndex implements CacheTagIndex {
   private readonly prefix: string
   private readonly scanCount: number
   private readonly knownKeysShards: number
+  private readonly numberedKnownKeysReadShards: number
   private readonly logger?: CacheLogger
   private readonly authoritativeValuePrefix?: string
   private readonly atomicValueWrites: boolean
@@ -166,6 +170,16 @@ export class RedisTagIndex implements CacheTagIndex {
     this.prefix = options.prefix ?? 'layercache:tag-index'
     this.scanCount = options.scanCount ?? 100
     this.knownKeysShards = normalizeKnownKeysShards(options.knownKeysShards)
+    const previous = options.previousKnownKeysShards
+    if (
+      previous !== undefined &&
+      (!Number.isSafeInteger(previous) || previous <= this.knownKeysShards || previous > MAX_TRANSITION_SHARDS)
+    ) {
+      throw new Error(
+        `RedisTagIndex.previousKnownKeysShards must be an integer greater than knownKeysShards and at most ${MAX_TRANSITION_SHARDS}.`
+      )
+    }
+    this.numberedKnownKeysReadShards = previous ?? (this.knownKeysShards === 1 ? 0 : this.knownKeysShards)
     this.logger = options.logger
     this.authoritativeValuePrefix = options.authoritativeValuePrefix
     this.atomicValueWrites = options.atomicValueWrites === true
@@ -218,6 +232,7 @@ export class RedisTagIndex implements CacheTagIndex {
     const prepareValue = layer[PREPARE_ATOMIC_REDIS_VALUE]?.bind(layer)
     if (!prepareValue) throw new Error('RedisTagIndex.atomicValueWrites requires a compatible RedisLayer.')
     return async (key, value, ttl, tags, canStart) => {
+      if (canStart?.() === false) return false
       const prepared = await prepareValue(key, value, ttl)
       const expire = prepared.ttl && prepared.ttl > 0 ? prepared.ttl : 0
       if (!Number.isSafeInteger(expire)) {
@@ -226,12 +241,12 @@ export class RedisTagIndex implements CacheTagIndex {
       const reverseKey = this.keyTagsKey(key)
       const next = [...new Set(tags)]
       for (let attempt = 0; attempt < MAX_MEMBERSHIP_ATTEMPTS; attempt++) {
-        if (canStart?.() === false) return
+        if (canStart?.() === false) return false
         const previous =
           tags === undefined
             ? []
             : await prepared.runCommand('read-tag-memberships', () => this.client.smembers(reverseKey))
-        if (canStart?.() === false) return
+        if (canStart?.() === false) return false
         const keys = [
           prepared.valueKey,
           this.knownKeysKeyFor(key),
@@ -253,7 +268,7 @@ export class RedisTagIndex implements CacheTagIndex {
             ...next
           )
         )
-        if (written === 1 || written === '1') return
+        if (written === 1 || written === '1') return true
         if (written !== 0 && written !== '0') throw new Error('Unexpected RedisTagIndex atomic write reply.')
       }
       throw new Error('RedisTagIndex atomic write exceeded the membership retry limit.')
@@ -435,7 +450,7 @@ export class RedisTagIndex implements CacheTagIndex {
    */
   async forEachKeyForPrefix(prefix: string, visitor: (key: string) => void | Promise<void>): Promise<void> {
     const visited = new Set<string>()
-    for (const knownKeysKey of await this.knownKeysKeysForRead()) {
+    for await (const knownKeysKey of this.knownKeysKeysForRead()) {
       let cursor = '0'
 
       do {
@@ -477,7 +492,7 @@ export class RedisTagIndex implements CacheTagIndex {
    */
   async forEachKeyMatchingPattern(pattern: string, visitor: (key: string) => void | Promise<void>): Promise<void> {
     const visited = new Set<string>()
-    for (const knownKeysKey of await this.knownKeysKeysForRead()) {
+    for await (const knownKeysKey of this.knownKeysKeysForRead()) {
       let cursor = '0'
 
       do {
@@ -548,27 +563,27 @@ export class RedisTagIndex implements CacheTagIndex {
 
   /**
    * Checks one Redis SSCAN page of known keys. Reuse the returned cursor until
-   * it is null to sweep all shards, including the legacy set. Redis COUNT is a
+   * it is null to sweep configured shards, including the legacy set and any
+   * retained shards from previousKnownKeysShards. Redis COUNT is a
    * hint, not a strict page size. This requires authoritativeValuePrefix.
    */
   async pruneMissingKeys(cursor = '0:0'): Promise<{ cursor: string | null; scanned: number; missing: number }> {
     if (this.authoritativeValuePrefix === undefined) {
       throw new Error('RedisTagIndex.pruneMissingKeys requires authoritativeValuePrefix.')
     }
-    const sets =
-      this.knownKeysShards === 1 ? this.knownKeysKeys() : [this.legacyKnownKeysKey(), ...this.knownKeysKeys()]
     const match = /^(0|[1-9]\d*):(0|[1-9]\d*)$/.exec(cursor)
     const setIndex = match ? Number(match[1]) : -1
-    const scanSet = sets[setIndex]
     const scanCursor = match?.[2]
-    if (scanSet === undefined || scanCursor === undefined) {
+    if (setIndex < 0 || setIndex > this.numberedKnownKeysReadShards || scanCursor === undefined) {
       throw new Error('RedisTagIndex.pruneMissingKeys received an invalid cursor.')
     }
+    const scanSet = setIndex === 0 ? this.legacyKnownKeysKey() : this.numberedKnownKeysKey(setIndex - 1)
 
     const [next, keys] = await this.client.sscan(scanSet, scanCursor, 'COUNT', this.scanCount)
     const unique = [...new Set(keys)]
     const missing = unique.length - (await this.filterLiveKeys(unique, scanSet)).length
-    const nextCursor = next !== '0' ? `${setIndex}:${next}` : setIndex + 1 < sets.length ? `${setIndex + 1}:0` : null
+    const nextCursor =
+      next !== '0' ? `${setIndex}:${next}` : setIndex < this.numberedKnownKeysReadShards ? `${setIndex + 1}:0` : null
     return { cursor: nextCursor, scanned: keys.length, missing }
   }
 
@@ -631,35 +646,26 @@ export class RedisTagIndex implements CacheTagIndex {
   }
 
   private knownKeysKeyFor(key: string): string {
-    if (this.knownKeysShards === 1) {
-      return `${this.prefix}:keys`
-    }
-
-    return `${this.prefix}:keys:${simpleHash(key) % this.knownKeysShards}`
+    if (this.knownKeysShards === 1) return this.legacyKnownKeysKey()
+    return this.numberedKnownKeysKey(simpleHash(key) % this.knownKeysShards)
   }
 
-  private async knownKeysKeysForRead(): Promise<string[]> {
-    if (this.knownKeysShards === 1) {
-      return [this.legacyKnownKeysKey()]
-    }
-
-    const shardedKeys = this.knownKeysKeys()
+  private async *knownKeysKeysForRead(): AsyncGenerator<string> {
     const legacyKey = this.legacyKnownKeysKey()
-    const legacyExists = (await this.client.exists(legacyKey)) > 0
-    if (!legacyExists) {
-      return shardedKeys
+    if (this.knownKeysShards === 1) {
+      yield legacyKey
+    } else if ((await this.client.exists(legacyKey)) > 0) {
+      this.warnLegacyKnownKeys(legacyKey)
+      yield legacyKey
     }
 
-    this.warnLegacyKnownKeys(legacyKey)
-    return [legacyKey, ...shardedKeys]
+    for (let shard = 0; shard < this.numberedKnownKeysReadShards; shard++) {
+      yield this.numberedKnownKeysKey(shard)
+    }
   }
 
-  private knownKeysKeys(): string[] {
-    if (this.knownKeysShards === 1) {
-      return [`${this.prefix}:keys`]
-    }
-
-    return Array.from({ length: this.knownKeysShards }, (_, index) => `${this.prefix}:keys:${index}`)
+  private numberedKnownKeysKey(shard: number): string {
+    return `${this.legacyKnownKeysKey()}:${shard}`
   }
 
   private legacyKnownKeysKey(): string {
