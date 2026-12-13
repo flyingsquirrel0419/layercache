@@ -516,13 +516,13 @@ const data = await cache.get('user:123')
 // Try MsgpackSerializer.deserialize()
 // -> If success: return data
 // -> If error: try JsonSerializer.deserialize()
-// -> If success: return data, migrate to MessagePack
+// -> If success: return data, attempt to migrate to MessagePack
 // -> If error: delete key and return null
 ```
 
 ### Auto-Migration
 
-When a value is successfully deserialized with a non-primary serializer, it's automatically rewritten with the primary serializer:
+A successful fallback read returns the decoded value and attempts to rewrite it with the primary serializer. In Redis, this in-place rewrite requires permission to run `EVAL` and the script's `GET` and `SET` on the cache keys. The rewrite preserves the TTL and does not overwrite a changed or expired entry. If scripting is unavailable or denied, the read can still succeed without rewriting anything.
 
 ```ts
 // Old data in Redis: JSON format
@@ -532,8 +532,7 @@ const oldData = '{"id":123,"name":"Alice"}'
 const data = await cache.get('user:123')
 // -> Try MessagePack: fails
 // -> Try JSON: succeeds, returns { id: 123, name: 'Alice' }
-// -> Rewrites with MessagePack
-// -> Next read is faster (MessagePack is first)
+// -> If the Redis rewrite succeeds, the next read decodes MessagePack first
 ```
 
 ### Migration Example
@@ -554,12 +553,11 @@ const redis = new RedisLayer({
   ]
 })
 
-// Phase 3: Data auto-migrates on access
-// -> Existing JSON keys work fine
-// -> On first read, rewritten as MessagePack
-// -> New keys written as MessagePack
+// Phase 3: Fallback reads attempt in-place migration if EVAL is allowed.
+// New writes use MessagePack regardless.
 
-// Phase 4: Remove JSON fallback (after all data migrated)
+// Phase 4: Remove JSON fallback only after verifying old entries were
+// rewritten, or after they have expired or been cleared.
 const redis = new RedisLayer({
   client: redis,
   serializer: new MsgpackSerializer()

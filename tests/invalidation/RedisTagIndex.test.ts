@@ -478,6 +478,45 @@ describe('authoritative Redis index pruning', () => {
     await expect(legacy.tagsForKey('cold-new')).resolves.toEqual([])
   })
 
+  it('removes expired keys from the scanned shard after increasing the shard count', async () => {
+    const redis = createTestRedis()
+    const oldIndex = new RedisTagIndex({ client: redis, prefix: 'grow:index', knownKeysShards: 2 })
+    const cache = new CacheStack([new RedisLayer({ client: redis, prefix: 'grow:values:' })], {
+      tagIndex: oldIndex
+    })
+    // Both single-letter keys hash to shard 1 with two shards, to shard 2 with three.
+    await cache.set('e', 'expired', { ttl: 60, tags: ['shared'] })
+    await cache.set('k', 'live', { ttl: 60_000, tags: ['shared'] })
+    await vi.waitFor(async () => expect(await redis.pttl('grow:values:e')).toBe(-2))
+    expect((await redis.smembers('grow:index:keys:1')).sort()).toEqual(['e', 'k'])
+    const newIndex = new RedisTagIndex({
+      client: redis,
+      prefix: 'grow:index',
+      authoritativeValuePrefix: 'grow:values:',
+      knownKeysShards: 3
+    })
+
+    const sweep = async () => {
+      let cursor: string | null = null
+      let missing = 0
+      let pages = 0
+      do {
+        const page = await newIndex.pruneMissingKeys(cursor ?? undefined)
+        cursor = page.cursor
+        missing += page.missing
+        expect(++pages).toBeLessThan(20)
+      } while (cursor !== null)
+      return missing
+    }
+
+    await expect(sweep()).resolves.toBe(1)
+    await expect(redis.smembers('grow:index:keys:1')).resolves.toEqual(['k'])
+    await expect(newIndex.tagsForKey('e')).resolves.toEqual([])
+    await expect(newIndex.keysForTag('shared')).resolves.toEqual(['k'])
+    await expect(cache.get('k')).resolves.toBe('live')
+    await expect(sweep()).resolves.toBe(0)
+  })
+
   it('preserves a payload rewritten after the preliminary lookup and before atomic pruning', async () => {
     const redis = createTestRedis()
     const writer = createTestRedis()

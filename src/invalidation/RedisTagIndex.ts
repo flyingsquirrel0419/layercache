@@ -115,9 +115,7 @@ end
 if redis.acl_check_cmd and not redis.acl_check_cmd('DEL', KEYS[2]) then
   return redis.error_reply('NOPERM RedisTagIndex pruning requires DEL on reverse keys.')
 end
-redis.call('SREM', KEYS[3], key)
-redis.call('SREM', KEYS[4], key)
-for i = 5, #KEYS do redis.call('SREM', KEYS[i], key) end
+for i = 3, #KEYS do redis.call('SREM', KEYS[i], key) end
 redis.call('DEL', KEYS[2])
 return 0
 `
@@ -385,7 +383,8 @@ export class RedisTagIndex implements CacheTagIndex {
         const [nextCursor, keys] = await this.client.sscan(knownKeysKey, cursor, 'COUNT', this.scanCount)
         cursor = nextCursor
         const candidates = keys.filter((key) => key.startsWith(prefix) && !visited.has(key))
-        const matches = this.authoritativeValuePrefix === undefined ? candidates : await this.filterLiveKeys(candidates)
+        const matches =
+          this.authoritativeValuePrefix === undefined ? candidates : await this.filterLiveKeys(candidates, knownKeysKey)
         for (const key of matches) {
           if (!visited.has(key)) {
             visited.add(key)
@@ -433,7 +432,8 @@ export class RedisTagIndex implements CacheTagIndex {
         )
         cursor = nextCursor
         const candidates = keys.filter((key) => PatternMatcher.matches(pattern, key) && !visited.has(key))
-        const matches = this.authoritativeValuePrefix === undefined ? candidates : await this.filterLiveKeys(candidates)
+        const matches =
+          this.authoritativeValuePrefix === undefined ? candidates : await this.filterLiveKeys(candidates, knownKeysKey)
         for (const key of matches) {
           if (!visited.has(key)) {
             visited.add(key)
@@ -508,12 +508,12 @@ export class RedisTagIndex implements CacheTagIndex {
 
     const [next, keys] = await this.client.sscan(scanSet, scanCursor, 'COUNT', this.scanCount)
     const unique = [...new Set(keys)]
-    const missing = unique.length - (await this.filterLiveKeys(unique)).length
+    const missing = unique.length - (await this.filterLiveKeys(unique, scanSet)).length
     const nextCursor = next !== '0' ? `${setIndex}:${next}` : setIndex + 1 < sets.length ? `${setIndex + 1}:0` : null
     return { cursor: nextCursor, scanned: keys.length, missing }
   }
 
-  private async filterLiveKeys(keys: string[], discoveredTagKey?: string): Promise<string[]> {
+  private async filterLiveKeys(keys: string[], discoveredIndexKey?: string): Promise<string[]> {
     const prefix = this.authoritativeValuePrefix
     if (prefix === undefined || keys.length === 0) return keys
     const pipeline = this.client.pipeline()
@@ -529,20 +529,25 @@ export class RedisTagIndex implements CacheTagIndex {
       if (status === undefined) throw new Error('RedisTagIndex received an incomplete value-existence reply.')
       const [error, count] = status
       if (error) throw error
-      if (count === 1 || count === '1' || (await this.retainIndexedKey(key, `${prefix}${key}`, discoveredTagKey))) {
+      if (count === 1 || count === '1' || (await this.retainIndexedKey(key, `${prefix}${key}`, discoveredIndexKey))) {
         live.push(key)
       }
     }
     return live
   }
 
-  private async retainIndexedKey(key: string, valueKey: string, discoveredTagKey?: string): Promise<boolean> {
+  private async retainIndexedKey(key: string, valueKey: string, discoveredIndexKey?: string): Promise<boolean> {
     const reverse = this.keyTagsKey(key)
     for (let attempt = 0; attempt < MAX_PRUNE_ATTEMPTS; attempt++) {
       const tags = await this.client.smembers(reverse)
-      const forward = new Set(tags.map((tag) => this.tagKeysKey(tag)))
-      if (discoveredTagKey !== undefined) forward.add(discoveredTagKey)
-      const keys = [valueKey, reverse, this.knownKeysKeyFor(key), this.legacyKnownKeysKey(), ...forward]
+      const memberships = new Set([
+        this.knownKeysKeyFor(key),
+        this.legacyKnownKeysKey(),
+        ...tags.map((tag) => this.tagKeysKey(tag))
+      ])
+      // After a shard-count change, the scanned shard can differ from today's hash.
+      if (discoveredIndexKey !== undefined) memberships.add(discoveredIndexKey)
+      const keys = [valueKey, reverse, ...memberships]
       const result = await this.client.eval(PRUNE_MISSING_KEY, keys.length, ...keys, key, tags.length, ...tags)
       if (result === 1 || result === '1') return true
       if (result === 0 || result === '0') return false
