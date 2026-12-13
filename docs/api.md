@@ -215,7 +215,16 @@ await cache.set('user:123', user, { ttl: 120_000, tags: ['user'] })
 
 #### `cache.mset<T>(entries): Promise<void>`
 
-Concurrent multi-key write.
+Writes multiple cache entries. By default the cache uses each layer’s bulk-write path when available.
+
+With `RedisTagIndex.atomicValueWrites: true`, entries are written in input order, including duplicate keys. Each entry commits separately. For example, if the second of three entries fails, the first can remain stored and the third is not attempted:
+
+| Setting | Result |
+|---|---|
+| Graceful degradation off | The promise rejects with the write error. Earlier confirmed entries are not rolled back. |
+| Graceful degradation on | The promise can resolve after a partial batch. Use the cache error event or metrics to detect degradation; resolution does not prove that every entry was stored. |
+
+Only writes acknowledged by Redis and still current emit a `set` event, increment the successful-write count, or broadcast write invalidation. A timed-out Redis command can still commit later, with its tags, without a success notification from the original call.
 
 #### `cache.delete(key, options?): Promise<void>`
 
@@ -1268,6 +1277,24 @@ Fallback serializer migration compares the stored bytes before rewriting and pre
 Opt in only when a **single RedisLayer is the authoritative value store** and the index uses the **same ioredis client instance** as the layer (standalone Redis or Sentinel primary). Specify an explicit, nonempty index prefix and the exact nonempty prefix configured on the RedisLayer. Use disjoint prefixes. Use the default `write-through` strategy. CacheStack rejects `write-behind`, multiple layers, or a mismatched client or value prefix. A stack with pruning enabled stays in write-through mode even if the caller later changes the supplied options object.
 
 With write-behind, a lookup or sweep could remove a fresh tag while its value is still queued. If you need deferred writes, leave `authoritativeValuePrefix` unset; ordinary tag invalidation remains available without pruning.
+
+To commit a cache value and its tag memberships together, add `atomicValueWrites: true` to
+`RedisTagIndex` alongside `authoritativeValuePrefix`. This is opt-in, requires Redis 7 or later,
+and keeps the same single-layer standalone or Sentinel write-through requirements. The
+client needs `EVAL`, `TYPE`, `SMEMBERS`, `SET`, `SADD`, `SREM`, and `DEL` on the
+corresponding value and index keys. Scripts denied by the backend do not fall back to a
+value-only write.
+
+This covers `CacheStack.set`, origin fills and refreshes, and each entry of `mset` separately
+(not the batch as a transaction). An entry failure stops the batch without rolling back
+previously committed entries. Only acknowledged entries that remain current count as
+successful writes or trigger write invalidation; with graceful degradation the call
+can resolve after a partial batch. Omitted tags preserve existing memberships; an explicit
+empty tag list removes them. Direct Redis writes and snapshot import are not converted.
+Enable it on every writer that shares the index and value prefixes to avoid mixing atomic
+and legacy writers. This does not cancel queued Redis writes after a timeout; if an atomic write completes late,
+its value and tag memberships are applied together. It does not make whole-tag invalidation
+a transaction or protect Redis keys from independent eviction.
 
 Example with write-through:
 

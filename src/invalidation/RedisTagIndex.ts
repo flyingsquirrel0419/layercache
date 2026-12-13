@@ -1,12 +1,17 @@
 import type Redis from 'ioredis'
 import {
+  type AtomicRedisWriter,
   CLEAN_UP_CACHE_MISS,
+  CONNECT_ATOMIC_REDIS_WRITER,
+  type KnownRedisLayer,
+  PREPARE_ATOMIC_REDIS_VALUE,
   REMOVE_AFTER_CACHE_DELETE,
   VALIDATE_REDIS_TAG_INDEX_AUTHORITY,
   matchesRedisValueLocation
 } from '../internal/RedisTagIndexAuthority'
 import type { CacheLayer, CacheLogger, CacheStackOptions, CacheTagIndex } from '../types'
 import { PatternMatcher } from './PatternMatcher'
+import { WRITE_VALUE_AND_TAGS } from './RedisAtomicValueWrite'
 
 const DEFAULT_KNOWN_KEYS_SHARDS = 16
 const MAX_TRANSITION_SHARDS = 65_536
@@ -141,6 +146,8 @@ interface RedisTagIndexOptions {
    * when using write-behind, independent stores, or multiple layers.
    */
   authoritativeValuePrefix?: string
+  /** Opt into per-entry atomic CacheStack writes on the authoritative Redis instance (Redis 7+). */
+  atomicValueWrites?: boolean
 }
 
 interface RedisTagIndexMigrationResult {
@@ -155,6 +162,7 @@ export class RedisTagIndex implements CacheTagIndex {
   private readonly numberedKnownKeysReadShards: number
   private readonly logger?: CacheLogger
   private readonly authoritativeValuePrefix?: string
+  private readonly atomicValueWrites: boolean
   private warnedLegacyKnownKeys = false
 
   constructor(options: RedisTagIndexOptions) {
@@ -174,6 +182,10 @@ export class RedisTagIndex implements CacheTagIndex {
     this.numberedKnownKeysReadShards = previous ?? (this.knownKeysShards === 1 ? 0 : this.knownKeysShards)
     this.logger = options.logger
     this.authoritativeValuePrefix = options.authoritativeValuePrefix
+    this.atomicValueWrites = options.atomicValueWrites === true
+    if (this.atomicValueWrites && this.authoritativeValuePrefix === undefined) {
+      throw new Error('RedisTagIndex.atomicValueWrites requires authoritativeValuePrefix.')
+    }
     if (
       this.authoritativeValuePrefix !== undefined &&
       'nodes' in this.client &&
@@ -213,6 +225,54 @@ export class RedisTagIndex implements CacheTagIndex {
       )
     }
     return true
+  }
+
+  [CONNECT_ATOMIC_REDIS_WRITER](layer: KnownRedisLayer): AtomicRedisWriter | undefined {
+    if (!this.atomicValueWrites) return undefined
+    const prepareValue = layer[PREPARE_ATOMIC_REDIS_VALUE]?.bind(layer)
+    if (!prepareValue) throw new Error('RedisTagIndex.atomicValueWrites requires a compatible RedisLayer.')
+    return async (key, value, ttl, tags, canStart) => {
+      if (canStart?.() === false) return false
+      const prepared = await prepareValue(key, value, ttl)
+      const expire = prepared.ttl && prepared.ttl > 0 ? prepared.ttl : 0
+      if (!Number.isSafeInteger(expire)) {
+        throw new Error('RedisTagIndex.atomicValueWrites requires an integer millisecond TTL.')
+      }
+      const reverseKey = this.keyTagsKey(key)
+      const next = [...new Set(tags)]
+      for (let attempt = 0; attempt < MAX_MEMBERSHIP_ATTEMPTS; attempt++) {
+        if (canStart?.() === false) return false
+        const previous =
+          tags === undefined
+            ? []
+            : await prepared.runCommand('read-tag-memberships', () => this.client.smembers(reverseKey))
+        if (canStart?.() === false) return false
+        const keys = [
+          prepared.valueKey,
+          this.knownKeysKeyFor(key),
+          reverseKey,
+          ...previous.map((tag) => this.tagKeysKey(tag)),
+          ...next.map((tag) => this.tagKeysKey(tag))
+        ]
+        const written = await prepared.runCommand('set-with-tags', () =>
+          this.client.eval(
+            WRITE_VALUE_AND_TAGS,
+            keys.length,
+            ...keys,
+            key,
+            prepared.payload,
+            expire,
+            tags === undefined ? 0 : 1,
+            previous.length,
+            ...previous,
+            ...next
+          )
+        )
+        if (written === 1 || written === '1') return true
+        if (written !== 0 && written !== '0') throw new Error('Unexpected RedisTagIndex atomic write reply.')
+      }
+      throw new Error('RedisTagIndex atomic write exceeded the membership retry limit.')
+    }
   }
 
   async [CLEAN_UP_CACHE_MISS](key: string): Promise<void> {
