@@ -7,6 +7,20 @@ let connectCalls = 0
 let delCalls: string[][] = []
 let migrateCalls = 0
 let tagIndexOptions: unknown[] = []
+let clusterInfo = 'cluster_enabled:0\r\n'
+let redisRole = 'master'
+let pruneCalls: string[] = []
+let pruneNext: string | null = '1:0'
+const pruneArgs = [
+  'prune-tag-index',
+  '--redis',
+  'redis://localhost:6379',
+  '--tag-index-prefix',
+  'index',
+  '--value-prefix',
+  'value:',
+  '--force'
+]
 
 vi.mock('ioredis', () => {
   function makeClient() {
@@ -16,6 +30,8 @@ vi.mock('ioredis', () => {
         return connectImpl()
       },
       scan: async () => scanImpl(),
+      info: async () => clusterInfo,
+      role: async () => [redisRole],
       del: async (...keys: string[]) => {
         delCalls.push(keys)
         return keys.length
@@ -40,6 +56,10 @@ vi.mock('../src/invalidation/RedisTagIndex', () => ({
     tagIndexOptions.push(options)
     return {
       keysForTag: async () => ['tag:key:1', 'tag:key:2'],
+      pruneMissingKeys: async (cursor: string) => {
+        pruneCalls.push(cursor)
+        return { cursor: pruneNext, scanned: 3, missing: 1 }
+      },
       migrateLegacyKnownKeys: async () => {
         migrateCalls += 1
         return { migratedKeys: 2 }
@@ -60,6 +80,10 @@ describe('CLI — main()', () => {
     delCalls = []
     migrateCalls = 0
     tagIndexOptions = []
+    clusterInfo = 'cluster_enabled:0\r\n'
+    redisRole = 'master'
+    pruneCalls = []
+    pruneNext = '1:0'
     originalNodeEnv = process.env.NODE_ENV
     stdoutOutput = []
     stderrOutput = []
@@ -161,6 +185,69 @@ describe('CLI — main()', () => {
     const output = stdoutOutput.join('')
     expect(output).toContain('deletedKeys')
     expect(output).toContain('user:1')
+  })
+
+  it('prunes one page by default and prints its resumable cursor', async () => {
+    const { main } = await import('../src/cli-main')
+    await main(pruneArgs)
+    expect(pruneCalls).toEqual(['0:0'])
+    expect(tagIndexOptions).toEqual([expect.objectContaining({ prefix: 'index', authoritativeValuePrefix: 'value:' })])
+    expect(JSON.parse(stdoutOutput.join(''))).toEqual({ cursor: '1:0', pages: 1, scanned: 3, missing: 1 })
+  })
+
+  it('resumes a supplied cursor, forwards shard settings and respects the page cap', async () => {
+    const { main } = await import('../src/cli-main')
+    await main([
+      ...pruneArgs,
+      '--cursor',
+      '2:37',
+      '--pages',
+      '2',
+      '--known-key-shards',
+      '3',
+      '--previous-known-key-shards',
+      '16'
+    ])
+    expect(pruneCalls).toEqual(['2:37', '1:0'])
+    expect(tagIndexOptions).toEqual([expect.objectContaining({ knownKeysShards: 3, previousKnownKeysShards: 16 })])
+    expect(JSON.parse(stdoutOutput.join(''))).toEqual({ cursor: '1:0', pages: 2, scanned: 6, missing: 2 })
+  })
+
+  it('stops at the end of a sweep even when more pages were allowed', async () => {
+    const { main } = await import('../src/cli-main')
+    pruneNext = null
+    await main([...pruneArgs, '--pages', '5'])
+    expect(pruneCalls).toEqual(['0:0'])
+    expect(JSON.parse(stdoutOutput.join('')).cursor).toBeNull()
+  })
+
+  it.each([
+    [pruneArgs.slice(0, -1), /requires --force/],
+    [pruneArgs.map((v) => (v === 'value:' ? 'index:' : v)), /disjoint/],
+    [[...pruneArgs, '--pages', '101'], /between 1 and 100/],
+    [[...pruneArgs, '--cursor', 'bad'], /must be a cursor/],
+    [[...pruneArgs, '--page', '2'], /unknown or duplicate/],
+    [[...pruneArgs, '--redis', 'redis://elsewhere'], /unknown or duplicate/]
+  ] as const)('fails closed on invalid prune arguments: %j', async (args, message) => {
+    const { main } = await import('../src/cli-main')
+    await main([...args])
+    expect(process.exitCode).toBe(1)
+    expect(stderrOutput.join('')).toMatch(message)
+    expect(connectCalls).toBe(0)
+    expect(pruneCalls).toEqual([])
+  })
+
+  it.each([
+    ['cluster_enabled:1', 'master'],
+    ['cluster_enabled:0', 'slave']
+  ])('refuses prune against topology %s / %s', async (info, role) => {
+    const { main } = await import('../src/cli-main')
+    clusterInfo = info
+    redisRole = role
+    await main(pruneArgs)
+    expect(process.exitCode).toBe(1)
+    expect(stderrOutput.join('')).toContain('non-cluster Redis primary')
+    expect(pruneCalls).toEqual([])
   })
 
   it('inspect command outputs key metadata', async () => {

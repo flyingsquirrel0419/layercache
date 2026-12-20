@@ -254,6 +254,20 @@ layercache migrate-tag-index \
 
 Use this after upgrading an existing RedisTagIndex that previously stored known keys in a single `&lt;prefix&gt;:keys` set. New RedisTagIndex instances default to 16 known-key shards.
 
+### prune-tag-index
+
+Remove tag index entries whose Redis value no longer exists, including keys that are never read after they expire. Only run this against the **primary** for a single authoritative RedisLayer using write-through, with the index and values in the same Redis database. Do not use it with write-behind, a shared index covering several independent value stores, or Redis Cluster.
+
+```bash
+layercache prune-tag-index --redis redis://localhost:6379 \
+  --tag-index-prefix app:tag-index --value-prefix app:values: \
+  --force --pages 4
+```
+
+Both prefixes are required and must match the deployed configuration exactly (including the value prefix's delimiter); a wrong value prefix can remove memberships for live cache entries. This command changes index metadata, not cache payloads. It requires `INFO cluster` and `ROLE` in addition to the RedisTagIndex pruning commands permitted by your ACL. Use the current primary endpoint for Sentinel deployments.
+
+The JSON result includes `cursor`, `pages`, `scanned` and `missing`. Pass a non-null cursor back via `--cursor` on the same configuration, or begin a new sweep after `null`. The default limit is one scan page, up to 100 via `--pages`; Redis may return more members per page than its COUNT hint. Match `--known-key-shards` (default 16) and, during a shard reduction, `--previous-known-key-shards`. Schedule a single sweep worker if you want periodic cleanup.
+
 ## Options
 
 ### Global Options
