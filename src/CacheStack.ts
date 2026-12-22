@@ -1265,8 +1265,24 @@ export class CacheStack extends EventEmitter {
       fromOrigin && this.authoritativeRedisPruning && this.isGracefulDegradationEnabled() ? this.layers[0] : undefined
     if (forgivingLayer && this.shouldSkipLayer(forgivingLayer)) return false
     const writeId = createInstanceId()
-    const committed = await this.layerWriter.writeAcrossLayers(key, kind, value, resolvedOptions, fence, writeId)
-    if (forgivingLayer && this.shouldSkipLayer(forgivingLayer)) return false
+    let acknowledged = false
+    const committed = await this.layerWriter.writeAcrossLayers(
+      key,
+      kind,
+      value,
+      resolvedOptions,
+      fence,
+      writeId,
+      (layer) => {
+        if (layer === forgivingLayer) acknowledged = true
+      }
+    )
+    if (forgivingLayer && this.shouldSkipLayer(forgivingLayer)) {
+      // A concurrent failure may put Redis into cooldown after the write succeeded.
+      // Do not leave our acknowledged payload without its memberships.
+      if (committed && acknowledged) await this.cleanupFailedOriginStore(forgivingLayer, key, writeId)
+      return false
+    }
     if (!committed) return false
     if (this.maintenance.isWriteOutdated(key, clearEpoch, keyEpoch)) {
       return false
@@ -1281,16 +1297,7 @@ export class CacheStack extends EventEmitter {
     } catch (error) {
       if (!forgivingLayer) throw error
       // An index failure must not fail the origin result or evict a newer write.
-      if (supportsConditionalDelete(forgivingLayer)) {
-        try {
-          const captured = await forgivingLayer[captureConditionalDelete](key)
-          if (isStoredValueEnvelope(captured.stored) && captured.stored.writeId === writeId) {
-            await captured.deleteIfUnchanged()
-          }
-        } catch (cleanupError) {
-          await this.reportRecoverableLayerFailure(forgivingLayer, 'failed-origin-store-cleanup', cleanupError)
-        }
-      }
+      await this.cleanupFailedOriginStore(forgivingLayer, key, writeId)
       await this.handleLayerFailure(forgivingLayer, 'origin-index-store', error)
       return false
     }
@@ -1302,6 +1309,18 @@ export class CacheStack extends EventEmitter {
       await this.publishInvalidation({ scope: 'key', keys: [key], sourceId: this.instanceId, operation: 'write' })
     }
     return true
+  }
+
+  private async cleanupFailedOriginStore(layer: CacheLayer, key: string, writeId: string): Promise<void> {
+    if (!supportsConditionalDelete(layer)) return
+    try {
+      const captured = await layer[captureConditionalDelete](key)
+      if (isStoredValueEnvelope(captured.stored) && captured.stored.writeId === writeId) {
+        await captured.deleteIfUnchanged()
+      }
+    } catch (cleanupError) {
+      await this.reportRecoverableLayerFailure(layer, 'failed-origin-store-cleanup', cleanupError)
+    }
   }
 
   private async writeBatch(
