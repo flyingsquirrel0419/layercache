@@ -33,10 +33,26 @@ try {
     expectStatus(help, 0)
     assert.match(help.stdout, /^Usage:/m)
     assert.match(help.stdout, /layercache stats --redis/)
+    assert.match(help.stdout, /layercache prune-tag-index --redis/)
   }
   const missingRedis = npm(['exec', '--offline', '--', 'layercache', 'stats'])
   expectStatus(missingRedis, 1)
   assert.match(missingRedis.stdout, /^Usage:/m)
+  const unsafePrune = npm([
+    'exec',
+    '--offline',
+    '--',
+    'layercache',
+    'prune-tag-index',
+    '--redis',
+    'redis://localhost:1',
+    '--tag-index-prefix',
+    'index',
+    '--value-prefix',
+    'value:'
+  ])
+  expectStatus(unsafePrune, 1)
+  assert.match(unsafePrune.stderr, /requires --force/)
   console.log('Packed CLI: npm exec shows help and rejects incomplete commands')
 
   writeFileSync(
