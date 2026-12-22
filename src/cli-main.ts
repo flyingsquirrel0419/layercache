@@ -4,6 +4,19 @@ import { isStoredValueEnvelope, resolveStoredValue } from './internal/StoredValu
 import { RedisTagIndex } from './invalidation/RedisTagIndex'
 
 const CONNECT_TIMEOUT_MS = 5_000
+const MAX_PRUNE_PAGES = 100
+const PRUNE_FLAGS = new Set([
+  '--redis',
+  '--tag-index-prefix',
+  '--value-prefix',
+  '--cursor',
+  '--pages',
+  '--known-key-shards',
+  '--previous-known-key-shards',
+  '--force',
+  '--require-tls',
+  '--allow-plaintext'
+])
 
 interface ParsedArgs {
   command?: string
@@ -13,6 +26,10 @@ interface ParsedArgs {
   key?: string
   tagIndexPrefix?: string
   knownKeysShards?: number
+  previousKnownKeysShards?: number
+  valuePrefix?: string
+  pruneCursor?: string
+  prunePages?: number
   scanLimit?: number
   requireTls?: boolean
   allowPlaintext?: boolean
@@ -35,6 +52,20 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     printUsage()
     process.exitCode = 1
     return
+  }
+
+  const prune = args.command === 'prune-tag-index'
+  if (prune) {
+    const { tagIndexPrefix, valuePrefix } = args
+    if (!args.force || !tagIndexPrefix?.trim() || !valuePrefix?.trim()) {
+      argumentError('prune-tag-index requires --force, --tag-index-prefix, and --value-prefix.')
+      return
+    }
+    const indexNamespace = `${tagIndexPrefix}:`
+    if (indexNamespace.startsWith(valuePrefix) || valuePrefix.startsWith(indexNamespace)) {
+      argumentError('prune-tag-index requires disjoint cache value and tag index prefixes.')
+      return
+    }
   }
 
   const redisUrl = validateRedisUrl(args.redisUrl)
@@ -139,6 +170,37 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       return
     }
 
+    if (prune) {
+      const cluster = await redis.info('cluster')
+      if (!/^cluster_enabled:0\r?$/m.test(cluster)) {
+        throw new Error('prune-tag-index requires a non-cluster Redis primary.')
+      }
+      const role = await redis.role()
+      if (!Array.isArray(role) || role[0] !== 'master') {
+        throw new Error('prune-tag-index requires a non-cluster Redis primary.')
+      }
+      const tagIndex = new RedisTagIndex({
+        client: redis,
+        prefix: args.tagIndexPrefix,
+        authoritativeValuePrefix: args.valuePrefix,
+        knownKeysShards: args.knownKeysShards,
+        previousKnownKeysShards: args.previousKnownKeysShards
+      })
+      let cursor: string | null = args.pruneCursor ?? '0:0'
+      let pages = 0
+      let scanned = 0
+      let missing = 0
+      while (cursor !== null && pages < (args.prunePages ?? 1)) {
+        const page = await tagIndex.pruneMissingKeys(cursor)
+        cursor = page.cursor
+        scanned += page.scanned
+        missing += page.missing
+        pages++
+      }
+      process.stdout.write(`${JSON.stringify({ cursor, pages, scanned, missing }, null, 2)}\n`)
+      return
+    }
+
     if (args.command === 'inspect') {
       if (!args.key) {
         throw new Error('inspect requires --key <key>.')
@@ -171,7 +233,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     process.exitCode = 1
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : String(error)
-    process.stderr.write(`Error: ${message}\n`)
+    process.stderr.write(`Error: ${maskRedisUrlsInText(message)}\n`)
     process.exitCode = 1
   } finally {
     redis.disconnect()
@@ -201,10 +263,22 @@ function validateRedisUrl(url: string): string | null {
 function parseArgs(argv: string[]): ParsedArgs {
   const [command, ...rest] = argv
   const parsed: ParsedArgs = { command }
+  const seen = new Set<string>()
 
   for (let index = 0; index < rest.length; index += 1) {
     const token = rest[index]
     const value = rest[index + 1]
+    if (command === 'prune-tag-index') {
+      if (!PRUNE_FLAGS.has(token) || seen.has(token)) {
+        argumentError('prune-tag-index received an unknown or duplicate option.')
+        return { ...parsed, parseError: true }
+      }
+      seen.add(token)
+      if (!['--force', '--require-tls', '--allow-plaintext'].includes(token) && (!value || value.startsWith('--'))) {
+        argumentError(`${token} requires a value.`)
+        return { ...parsed, parseError: true }
+      }
+    }
     if (token === '--redis') {
       if (!value || value.startsWith('--')) {
         process.stderr.write('Error: --redis requires a value (e.g. redis://localhost:6379)\n')
@@ -225,6 +299,26 @@ function parseArgs(argv: string[]): ParsedArgs {
       index += 1
     } else if (token === '--tag-index-prefix') {
       parsed.tagIndexPrefix = value
+      index += 1
+    } else if (command === 'prune-tag-index' && token === '--value-prefix') {
+      parsed.valuePrefix = value
+      index += 1
+    } else if (command === 'prune-tag-index' && token === '--cursor') {
+      if (!/^(0|[1-9]\d*):(0|[1-9]\d*)$/.test(value)) {
+        argumentError('--cursor must be a cursor returned by prune-tag-index.')
+        return { ...parsed, parseError: true }
+      }
+      parsed.pruneCursor = value
+      index += 1
+    } else if (command === 'prune-tag-index' && (token === '--pages' || token === '--previous-known-key-shards')) {
+      const count = Number(value)
+      const max = token === '--pages' ? MAX_PRUNE_PAGES : 65_536
+      if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(count) || count > max) {
+        argumentError(`${token} requires an integer between 1 and ${max}.`)
+        return { ...parsed, parseError: true }
+      }
+      if (token === '--pages') parsed.prunePages = count
+      else parsed.previousKnownKeysShards = count
       index += 1
     } else if (token === '--known-key-shards') {
       if (!value || value.startsWith('--')) {
@@ -270,6 +364,11 @@ function parseArgs(argv: string[]): ParsedArgs {
   return parsed
 }
 
+function argumentError(message: string): void {
+  process.stderr.write(`Error: ${message}\n`)
+  process.exitCode = 1
+}
+
 const BATCH_DELETE_SIZE = 500
 const DEFAULT_SCAN_MAX_KEYS = 100_000
 
@@ -306,6 +405,8 @@ function printUsage(): void {
       '  layercache inspect --redis <url> --key <key>\n' +
       '  layercache invalidate --redis <url> [--pattern <glob> | --tag <tag>] [--tag-index-prefix <prefix>]\n' +
       '  layercache migrate-tag-index --redis <url> [--tag-index-prefix <prefix>] [--known-key-shards <count>]\n' +
+      '  layercache prune-tag-index --redis <url> --tag-index-prefix <prefix> --value-prefix <prefix> --force\n' +
+      '    [--cursor <cursor>] [--pages <1..100>] [--known-key-shards <count>] [--previous-known-key-shards <count>]\n' +
       '\n' +
       'Options:\n' +
       '  --redis <url>               Redis connection URL (e.g. redis://localhost:6379)\n' +
@@ -314,6 +415,10 @@ function printUsage(): void {
       '  --tag <tag>                 Invalidate by tag name\n' +
       '  --tag-index-prefix <prefix> Redis key prefix for tag index (default: layercache:tag-index)\n' +
       '  --known-key-shards <count>  Shard count for RedisTagIndex migration (default: 16)\n' +
+      '  --value-prefix <prefix>     Exact authoritative RedisLayer value prefix (prune only)\n' +
+      '  --cursor <cursor>           Resume pruning from a previous JSON result\n' +
+      '  --pages <1..100>            Maximum prune scan pages (default: 1)\n' +
+      '  --force                    Confirm that the prune target/prefixes are correct\n' +
       '  --limit <count>             Maximum Redis keys to scan (default: 100000)\n' +
       '  --require-tls               Reject non-TLS (redis://) connections\n' +
       '  --allow-plaintext          Explicitly allow redis:// when NODE_ENV=production\n'
