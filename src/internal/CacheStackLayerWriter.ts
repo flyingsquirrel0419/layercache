@@ -52,10 +52,11 @@ export class CacheStackLayerWriter {
     kind: CacheWriteKind,
     value: unknown,
     writeOptions?: CacheWriteOptions,
-    fence?: CacheWriteFence
+    fence?: CacheWriteFence,
+    writeId = createInstanceId(),
+    onLayerWriteAcknowledged?: (layer: CacheLayer) => void
   ): Promise<boolean> {
     const now = Date.now()
-    const writeId = createInstanceId()
     const clearEpoch = fence?.clearEpoch ?? this.options.maintenance.currentClearEpoch()
     const keyEpoch = fence?.keyEpoch ?? this.options.maintenance.currentKeyEpoch(key)
     const canStart = fence?.canStart
@@ -77,6 +78,7 @@ export class CacheStackLayerWriter {
         if (canStart?.() === false) return
         try {
           await layer.set(entry.key, entry.value, entry.ttl)
+          onLayerWriteAcknowledged?.(layer)
         } catch (error) {
           await this.options.handleLayerFailure(layer, 'write', error)
         }

@@ -242,19 +242,57 @@ describe('RedisLayer', () => {
     await expect(otherLayer.size()).resolves.toBe(1)
   })
 
-  it('can deserialize with fallback serializers and rewrite using the primary serializer', async () => {
+  realRedisTest.it('migrates fallback serialization without changing the existing expiry', async () => {
     const client = createTestRedis()
     const json = new JsonSerializer()
     const msgpack = new MsgpackSerializer()
     const layer = new RedisLayer({ client, serializer: [msgpack, json] })
 
-    await client.set('legacy', json.serialize({ legacy: true }) as string)
+    await client.set('legacy', json.serialize({ legacy: true }) as string, 'PX', 60_000)
+    const before = Number(await client.pexpiretime('legacy'))
 
     await expect(layer.get('legacy')).resolves.toEqual({ legacy: true })
 
     const raw = await client.getBuffer('legacy')
     expect(raw).not.toBeNull()
     expect(() => msgpack.deserialize(raw as Buffer)).not.toThrow()
+    expect(Number(await client.pexpiretime('legacy'))).toBe(before)
+  })
+
+  it.each(['missing', 'replaced'] as const)(
+    'does not restore a %s value during serializer migration',
+    async (state) => {
+      const client = createTestRedis()
+      const writer = client.duplicate()
+      const json = new JsonSerializer()
+      const msgpack = new MsgpackSerializer()
+      const key = `serializer-race:${state}`
+      const layer = new RedisLayer({ client, serializer: [msgpack, json] })
+      const oldValue = { old: true }
+      const replacement = json.serialize({ replacement: true }) as string
+      await client.set(key, json.serialize(oldValue) as string, 'PX', 60_000)
+      const get = client.getBuffer.bind(client)
+      vi.spyOn(client, 'getBuffer').mockImplementationOnce(async (name) => {
+        const payload = await get(name)
+        if (state === 'missing') await writer.del(name)
+        else await writer.set(name, replacement, 'PX', 30_000)
+        return payload
+      })
+      await expect(layer.get(key)).resolves.toEqual(oldValue)
+      await expect(writer.get(key)).resolves.toBe(state === 'missing' ? null : replacement)
+    }
+  )
+
+  it('returns the fallback-decoded value when in-place migration is unavailable', async () => {
+    const client = createTestRedis()
+    const json = new JsonSerializer()
+    const layer = new RedisLayer({ client, serializer: [new MsgpackSerializer(), json] })
+    const key = 'no-eval-migration'
+    const raw = json.serialize({ legacy: true }) as string
+    await client.set(key, raw)
+    vi.spyOn(client, 'eval').mockRejectedValueOnce(new Error('NOPERM'))
+    await expect(layer.get(key)).resolves.toEqual({ legacy: true })
+    await expect(client.get(key)).resolves.toBe(raw)
   })
 
   it('treats oversized decompressed payloads as cache misses and removes the key', async () => {
@@ -374,15 +412,16 @@ describe('RedisLayer', () => {
       ).decodePayload(Buffer.from('not-compressed'))
     ).resolves.toEqual(Buffer.from('not-compressed'))
 
-    const ttlSpy = vi.spyOn(client, 'pttl').mockResolvedValueOnce(-1)
-    const setSpy = vi.spyOn(client, 'set')
+    const raw = new JsonSerializer().serialize({ ok: true }) as string
+    await client.set('rewrite:key', raw, 'PX', 60_000)
+    const evalSpy = vi.spyOn(client, 'eval')
     await (
       layer as {
-        rewriteWithPrimarySerializer: (key: string, value: unknown) => Promise<void>
+        rewriteWithPrimarySerializer: (key: string, value: unknown, sampled: string) => Promise<void>
       }
-    ).rewriteWithPrimarySerializer('rewrite:key', { ok: true })
-    expect(ttlSpy).toHaveBeenCalled()
-    expect(setSpy).toHaveBeenCalled()
+    ).rewriteWithPrimarySerializer('rewrite:key', { ok: true }, raw)
+    expect(evalSpy).toHaveBeenCalled()
+    expect(evalSpy).toHaveBeenCalledWith(expect.any(String), 1, 'rewrite:key', raw, 'replace', raw)
 
     const delSpy = vi.spyOn(client, 'del').mockRejectedValueOnce(new Error('cannot delete'))
     await (

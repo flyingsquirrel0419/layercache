@@ -3,6 +3,7 @@ import { promisify } from 'node:util'
 import { brotliCompress, createBrotliDecompress, createGunzip, gzip } from 'node:zlib'
 import type { Cluster, Redis } from 'ioredis'
 import { type ConditionalCacheDelete, captureConditionalDelete } from '../internal/ConditionalCacheDelete'
+import { MATCH_REDIS_VALUE_LOCATION, READ_FOR_SLIDING_TTL, type SlidingRead } from '../internal/RedisTagIndexAuthority'
 import { unwrapStoredValue } from '../internal/StoredValue'
 import { JsonSerializer } from '../serialization/JsonSerializer'
 import type { CacheLayer, CacheLayerEntryMutation, CacheLayerSetManyEntry, CacheSerializer } from '../types'
@@ -30,6 +31,13 @@ if ARGV[2] == 'delete' then
   return redis.call('DEL', KEYS[1])
 end
 redis.call('SET', KEYS[1], ARGV[3], 'KEEPTTL')
+return 1
+`
+
+const EXTEND_IF_UNCHANGED = `
+local current = redis.call('GET', KEYS[1])
+if not current or current ~= ARGV[1] then return 0 end
+redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
 return 1
 `
 
@@ -144,6 +152,28 @@ export class RedisLayer implements CacheLayer {
     }
 
     return this.deserializeOrDelete(key, payload)
+  }
+
+  async [READ_FOR_SLIDING_TTL](key: string): Promise<SlidingRead> {
+    this.validateKey(key)
+    const redisKey = this.withPrefix(key)
+    const payload = await this.runCommand(`get(${this.displayKey(key)})`, () => this.client.getBuffer(redisKey))
+    if (payload === null) return { stored: null }
+    const stored = await this.deserializeOrDelete(key, payload, 'conditional-delete')
+    if (stored === null) return { stored: null }
+    return {
+      stored,
+      extend: async (stored, ttl) => {
+        if (ttl === undefined || ttl <= 0) return
+        const expiresAt = Date.now() + ttl
+        const replacement = await this.encodePayload(this.primarySerializer().serialize(stored))
+        const remaining = expiresAt - Date.now()
+        if (remaining <= 0) return
+        await this.runCommand(`extendIfUnchanged(${this.displayKey(key)})`, () =>
+          this.client.eval(EXTEND_IF_UNCHANGED, 1, redisKey, payload, replacement, remaining)
+        )
+      }
+    }
   }
 
   /** Applies a mutation only if the Redis payload still matches the snapshot. */
@@ -465,6 +495,10 @@ export class RedisLayer implements CacheLayer {
     return results
   }
 
+  [MATCH_REDIS_VALUE_LOCATION](client: object, prefix: string): boolean {
+    return !this.cluster && this.client === client && this.prefix === prefix
+  }
+
   private withPrefix(key: string): string {
     return `${this.prefix}${key}`
   }
@@ -491,13 +525,17 @@ export class RedisLayer implements CacheLayer {
     return key.length > 64 ? `${key.slice(0, 64)}...` : key
   }
 
-  private async deserializeOrDelete<T>(key: string, payload: string | Buffer, repair = true): Promise<T | null> {
+  private async deserializeOrDelete<T>(
+    key: string,
+    payload: string | Buffer,
+    repair: boolean | 'conditional-delete' = true
+  ): Promise<T | null> {
     let decodedPayload: string | Buffer
     try {
       decodedPayload = await this.decodePayload(payload)
     } catch {
       if (repair) {
-        await this.deleteCorruptedKey(key)
+        await this.deleteCorruptedKey(key, repair === 'conditional-delete' ? payload : undefined)
       }
       return null
     }
@@ -505,8 +543,8 @@ export class RedisLayer implements CacheLayer {
     for (const serializer of this.serializers) {
       try {
         const value = serializer.deserialize<T>(decodedPayload)
-        if (repair && serializer !== this.primarySerializer()) {
-          await this.rewriteWithPrimarySerializer(key, value).catch(() => undefined)
+        if (repair === true && serializer !== this.primarySerializer()) {
+          await this.rewriteWithPrimarySerializer(key, value, payload).catch(() => undefined)
         }
         return value
       } catch {
@@ -515,14 +553,19 @@ export class RedisLayer implements CacheLayer {
     }
 
     if (repair) {
-      await this.deleteCorruptedKey(key)
+      await this.deleteCorruptedKey(key, repair === 'conditional-delete' ? payload : undefined)
     }
     return null
   }
 
-  private async deleteCorruptedKey(key: string): Promise<void> {
+  private async deleteCorruptedKey(key: string, expectedPayload?: string | Buffer): Promise<void> {
     try {
-      await this.runCommand(`deleteCorrupted(${this.displayKey(key)})`, () => this.client.del(this.withPrefix(key)))
+      const redisKey = this.withPrefix(key)
+      await this.runCommand(`deleteCorrupted(${this.displayKey(key)})`, () =>
+        expectedPayload === undefined
+          ? this.client.del(redisKey)
+          : this.client.eval(DELETE_IF_UNCHANGED_SCRIPT, 1, redisKey, '1', expectedPayload)
+      )
     } catch (deleteError) {
       // Log but don't throw — the original deserialization failure is the primary issue.
       // The corrupted key will be retried on next access.
@@ -531,21 +574,14 @@ export class RedisLayer implements CacheLayer {
     }
   }
 
-  private async rewriteWithPrimarySerializer(key: string, value: unknown): Promise<void> {
-    const serialized = this.primarySerializer().serialize(value)
-    const payload = await this.encodePayload(serialized)
-    const ttl = await this.runCommand(`rewrite-ttl(${this.displayKey(key)})`, () =>
-      this.client.pttl(this.withPrefix(key))
-    )
-    if (ttl > 0) {
-      await this.runCommand(`rewrite-set(${this.displayKey(key)})`, () =>
-        this.client.set(this.withPrefix(key), payload as never, 'PX', ttl)
-      )
-      return
-    }
-
-    await this.runCommand(`rewrite-set(${this.displayKey(key)})`, () =>
-      this.client.set(this.withPrefix(key), payload as never)
+  private async rewriteWithPrimarySerializer(
+    key: string,
+    value: unknown,
+    sampledPayload: string | Buffer
+  ): Promise<void> {
+    const payload = await this.encodePayload(this.primarySerializer().serialize(value))
+    await this.runCommand(`rewrite-if-unchanged(${this.displayKey(key)})`, () =>
+      this.client.eval(MUTATE_IF_UNCHANGED, 1, this.withPrefix(key), sampledPayload, 'replace', payload)
     )
   }
 

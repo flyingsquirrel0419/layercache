@@ -38,6 +38,35 @@ try {
   expectStatus(missingRedis, 1)
   assert.match(missingRedis.stdout, /^Usage:/m)
   console.log('Packed CLI: npm exec shows help and rejects incomplete commands')
+
+  writeFileSync(
+    join(project, 'mixed-imports.mjs'),
+    `
+    import assert from 'node:assert/strict'
+    import { createRequire } from 'node:module'
+    import * as esm from 'layercache'
+    const cjs = createRequire(import.meta.url)('layercache')
+    for (const [stackModule, other] of [[esm, cjs], [cjs, esm]]) {
+      const client = {}
+      const layer = new other.RedisLayer({ client, prefix: 'values:' })
+      const index = new other.RedisTagIndex({ client, prefix: 'index', authoritativeValuePrefix: 'values:' })
+      assert.throws(
+        () => new stackModule.CacheStack([layer], { tagIndex: index, writeStrategy: 'write-behind' }),
+        /authoritative pruning does not support writeStrategy/
+      )
+      const foreignLayer = new stackModule.RedisLayer({ client, prefix: 'values:' })
+      assert.doesNotThrow(() => new other.CacheStack([foreignLayer], { tagIndex: index }))
+    }
+  `
+  )
+  const mixedImports = spawnSync(process.execPath, [join(project, 'mixed-imports.mjs')], {
+    cwd: project,
+    encoding: 'utf8',
+    timeout: 15_000
+  })
+  if (mixedImports.error) throw mixedImports.error
+  expectStatus(mixedImports, 0)
+  console.log('Packed package: authoritative pruning guards work across CommonJS and ESM')
 } finally {
   rmSync(project, { recursive: true, force: true })
 }

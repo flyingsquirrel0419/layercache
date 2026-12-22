@@ -573,10 +573,12 @@ export interface CacheCircuitBreakerOptions {
   breakerKey?: string
 }
 
-/** Graceful degradation settings for temporarily unhealthy layers. */
+/** Graceful degradation settings for unhealthy layers and distributed single-flight. */
 export interface CacheDegradationOptions {
   /** Milliseconds to skip a failed layer before trying it again. */
   retryAfterMs?: number
+  /** Set to false to propagate an origin rejection instead of retrying it outside the distributed lock. Defaults to true. */
+  retryOriginOnSingleFlightError?: boolean
 }
 
 /** Fetcher concurrency/rate limiting settings. */
