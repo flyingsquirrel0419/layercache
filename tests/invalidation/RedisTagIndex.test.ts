@@ -943,6 +943,45 @@ describe('Redis miss cleanup and sliding TTL', () => {
     await expect(layer.get('miss')).resolves.toBeNull()
   })
 
+  it.each([false, true])(
+    'handles an acknowledged origin write entering cooldown (replacement: %s)',
+    async (replace) => {
+      const client = createTestRedis()
+      const second = client.duplicate()
+      const prefix = `acknowledged-cooldown:${replace}:value:`
+      const options = { prefix: `acknowledged-cooldown:${replace}:index`, authoritativeValuePrefix: prefix }
+      const values = new RedisLayer({ client, prefix })
+      const newer = new RedisLayer({ client: second, prefix })
+      const index = new RedisTagIndex({ client, ...options })
+      const writer = new CacheStack([newer], { tagIndex: new RedisTagIndex({ client: second, ...options }) })
+      const stack = new CacheStack([values], { tagIndex: index, gracefulDegradation: true })
+      const originalSet = values.set.bind(values)
+      const track = vi.spyOn(index, 'track')
+      if (!isRealRedis) {
+        // The mock lacks binary Lua comparison; integration runs the real compare/delete.
+        vi.spyOn(values, captureConditionalDelete).mockImplementation(async (key) => ({
+          existed: true,
+          stored: await values.getEntry(key),
+          deleteIfUnchanged: async () => {
+            await values.delete(key)
+            return true
+          }
+        }))
+      }
+      vi.spyOn(values, 'set').mockImplementationOnce(async (...args) => {
+        await originalSet(...args)
+        if (replace) await writer.set('k', 'replacement', { tags: ['replacement-tag'] })
+        vi.spyOn(values, 'getEntry').mockRejectedValueOnce(new Error('unrelated temporary read failure'))
+        await expect(stack.getEntry('other')).resolves.toBeNull()
+      })
+
+      await expect(stack.get('k', async () => 'origin', { tags: ['new-tag'] })).resolves.toBe('origin')
+      expect(track).not.toHaveBeenCalled()
+      await expect(newer.get('k')).resolves.toBe(replace ? 'replacement' : null)
+      if (replace) await expect(index.tagsForKey('k')).resolves.toEqual(['replacement-tag'])
+    }
+  )
+
   it.each(['owned', 'replaced', 'strict', 'cleanup-fails'] as const)(
     'handles an origin tag-write failure without removing a newer value (%s)',
     async (mode) => {
@@ -1332,6 +1371,29 @@ describe('atomic authoritative Redis value writes', () => {
     await stack.invalidateByTag('b')
     await expect(layer.get('k')).resolves.toBe('five')
     await expect(layer.get('other')).resolves.toBeNull()
+  })
+
+  realRedisTest.it('keeps an acknowledged atomic origin write when another read enters cooldown', async () => {
+    const { client, layer, index, stack } = setup('atomic-cooldown', { graceful: true })
+    const publish = vi.fn()
+    stack.on('set', publish)
+    const run = client.eval.bind(client)
+    const dispatch = vi.spyOn(client, 'eval').mockImplementation(async (script, n, ...args) => {
+      const result = await run(script, n, ...args)
+      if (script.includes('atomicValueWrites requires Redis 7')) {
+        vi.spyOn(layer, 'getEntry').mockRejectedValueOnce(new Error('unrelated temporary read failure'))
+        await expect(stack.getEntry('other')).resolves.toBeNull()
+      }
+      return result
+    })
+    try {
+      await expect(stack.get('k', async () => 'origin', { tags: ['tag'] })).resolves.toBe('origin')
+      await expect(layer.get('k')).resolves.toBe('origin')
+      await expect(index.keysForTag('tag')).resolves.toEqual(['k'])
+      expect(publish).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ key: 'k' }))
+    } finally {
+      dispatch.mockRestore()
+    }
   })
 
   realRedisTest.it('an origin timeout can complete late without leaving an untagged value', async () => {

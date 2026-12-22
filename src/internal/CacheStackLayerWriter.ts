@@ -62,7 +62,8 @@ export class CacheStackLayerWriter {
     value: unknown,
     writeOptions?: CacheWriteOptions,
     fence?: CacheWriteFence,
-    writeId = createInstanceId()
+    writeId = createInstanceId(),
+    onLayerWriteAcknowledged?: (layer: CacheLayer) => void
   ): Promise<boolean> {
     const now = Date.now()
     const clearEpoch = fence?.clearEpoch ?? this.options.maintenance.currentClearEpoch()
@@ -97,6 +98,7 @@ export class CacheStackLayerWriter {
             )
           } else {
             await layer.set(entry.key, entry.value, entry.ttl)
+            onLayerWriteAcknowledged?.(layer)
           }
         } catch (error) {
           await this.options.handleLayerFailure(layer, 'write', error)
