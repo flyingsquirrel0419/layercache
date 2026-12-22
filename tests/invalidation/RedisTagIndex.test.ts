@@ -1,6 +1,7 @@
 import { Cluster, type Redis } from 'ioredis'
 import { describe, expect, it, vi } from 'vitest'
 import { CacheStack } from '../../src/CacheStack'
+import { RedisFailureBackoffStore } from '../../src/backoff/RedisFailureBackoffStore'
 import { captureConditionalDelete } from '../../src/internal/ConditionalCacheDelete'
 import { READ_FOR_SLIDING_TTL } from '../../src/internal/RedisTagIndexAuthority'
 import { RedisTagIndex } from '../../src/invalidation/RedisTagIndex'
@@ -1268,5 +1269,248 @@ describe('Redis miss cleanup and sliding TTL', () => {
     await expect(layer.get('k')).resolves.toBe('value')
     await expect(unrelated.get('k')).resolves.toBeNull()
     await expect(index.keysForTag('tag')).resolves.toEqual(['k'])
+  })
+})
+
+describe('atomic authoritative Redis value writes', () => {
+  function setup(prefix: string, options?: { timeout?: number; graceful?: boolean }) {
+    const client = createTestRedis()
+    const valuePrefix = `${prefix}:value:`
+    const indexPrefix = `${prefix}:index`
+    const layer = new RedisLayer({ client, prefix: valuePrefix, commandTimeoutMs: options?.timeout })
+    const index = new RedisTagIndex({
+      client,
+      prefix: indexPrefix,
+      authoritativeValuePrefix: valuePrefix,
+      atomicValueWrites: true
+    })
+    const stack = new CacheStack([layer], { tagIndex: index, gracefulDegradation: options?.graceful })
+    return { client, layer, index, stack, valuePrefix, indexPrefix }
+  }
+
+  it('rejects opt-in without an authoritative value prefix', () => {
+    expect(() => new RedisTagIndex({ client: createTestRedis(), atomicValueWrites: true })).toThrow(
+      'requires authoritativeValuePrefix'
+    )
+  })
+
+  realRedisTest.it.each([
+    { graceful: true, duplicate: false },
+    { graceful: true, duplicate: true },
+    { graceful: false, duplicate: false }
+  ])('accounts for the acknowledged batch entries only ($graceful, $duplicate)', async ({ graceful, duplicate }) => {
+    const { client, layer, index, indexPrefix } = setup(`atomic-batch-${graceful}-${duplicate}`)
+    const publish = vi.fn(async () => {})
+    const bus = { publish, subscribe: async () => () => {} }
+    const failureBackoffStore = new RedisFailureBackoffStore({ client, prefix: `${indexPrefix}:backoff` })
+    const clear = vi.spyOn(failureBackoffStore, 'clear')
+    const stack = new CacheStack([layer], {
+      tagIndex: index,
+      gracefulDegradation: graceful,
+      invalidationBus: bus,
+      broadcastL1Invalidation: true,
+      failureBackoff: 10_000,
+      failureBackoffStore
+    })
+    const set = vi.fn()
+    stack.on('set', set)
+    stack.on('error', vi.fn())
+    await client.set(`${indexPrefix}:tag:broken`, 'not a set')
+    try {
+      const batch = stack.mset([
+        { key: 'first', value: 'saved', options: { tags: ['confirmed'] } },
+        { key: duplicate ? 'first' : 'second', value: 'failed', options: { tags: ['broken'] } },
+        { key: 'third', value: 'never attempted', options: { tags: ['confirmed'] } }
+      ])
+      if (graceful) {
+        await expect(batch).resolves.toBeUndefined()
+      } else {
+        await expect(batch).rejects.toThrow('WRONGTYPE')
+      }
+      await expect(layer.get('first')).resolves.toBe('saved')
+      await expect(layer.get('second')).resolves.toBeNull()
+      await expect(layer.get('third')).resolves.toBeNull()
+      await expect(index.keysForTag('confirmed')).resolves.toEqual(['first'])
+      expect(set).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ key: 'first', tags: ['confirmed'] }))
+      expect(stack.getMetrics().sets).toBe(1)
+      expect(clear).toHaveBeenCalledExactlyOnceWith('first')
+      expect(publish).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ scope: 'keys', keys: ['first'], operation: 'write' })
+      )
+
+      if (graceful) {
+        await stack.set('skipped-single', 'never attempted')
+        await expect(layer.get('skipped-single')).resolves.toBeNull()
+        expect(set).toHaveBeenCalledTimes(1)
+        expect(stack.getMetrics().sets).toBe(1)
+        expect(clear).toHaveBeenCalledTimes(1)
+        expect(publish).toHaveBeenCalledTimes(1)
+      }
+    } finally {
+      await stack.disconnect()
+    }
+  })
+
+  realRedisTest.it('keeps TTLs and exact tag semantics for set, mset and retag', async () => {
+    const { client, layer, index, stack, valuePrefix } = setup('atomic-retag')
+    const set = vi.spyOn(client, 'set')
+    await stack.set('k', 'one', { tags: ['a', 'keep'], ttl: 60_000 })
+    await expect(layer.get('k')).resolves.toBe('one')
+    expect(await client.pttl(`${valuePrefix}k`)).toBeGreaterThan(0)
+    await stack.set('k', 'two')
+    await expect(index.tagsForKey('k')).resolves.toEqual(expect.arrayContaining(['a', 'keep']))
+    await stack.mset([
+      { key: 'k', value: 'three', options: { tags: ['keep', 'b'] } },
+      { key: 'other', value: 'four', options: { tags: ['b'] } }
+    ])
+    await expect(index.keysForTag('a')).resolves.toEqual([])
+    expect((await index.keysForTag('b')).sort()).toEqual(['k', 'other'])
+    await stack.set('k', 'five', { tags: [] })
+    await expect(index.tagsForKey('k')).resolves.toEqual([])
+    expect(set).not.toHaveBeenCalled()
+    await stack.invalidateByTag('b')
+    await expect(layer.get('k')).resolves.toBe('five')
+    await expect(layer.get('other')).resolves.toBeNull()
+  })
+
+  realRedisTest.it('keeps an acknowledged atomic origin write when another read enters cooldown', async () => {
+    const { client, layer, index, stack } = setup('atomic-cooldown', { graceful: true })
+    const publish = vi.fn()
+    stack.on('set', publish)
+    const run = client.eval.bind(client)
+    const dispatch = vi.spyOn(client, 'eval').mockImplementation(async (script, n, ...args) => {
+      const result = await run(script, n, ...args)
+      if (script.includes('atomicValueWrites requires Redis 7')) {
+        vi.spyOn(layer, 'getEntry').mockRejectedValueOnce(new Error('unrelated temporary read failure'))
+        await expect(stack.getEntry('other')).resolves.toBeNull()
+      }
+      return result
+    })
+    try {
+      await expect(stack.get('k', async () => 'origin', { tags: ['tag'] })).resolves.toBe('origin')
+      await expect(layer.get('k')).resolves.toBe('origin')
+      await expect(index.keysForTag('tag')).resolves.toEqual(['k'])
+      expect(publish).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ key: 'k' }))
+    } finally {
+      dispatch.mockRestore()
+    }
+  })
+
+  realRedisTest.it('an origin timeout can complete late without leaving an untagged value', async () => {
+    const { client, layer, index, stack } = setup('atomic-late', { timeout: 100, graceful: true })
+    const second = client.duplicate()
+    const other = new CacheStack([new RedisLayer({ client: second, prefix: 'atomic-late:value:' })], {
+      tagIndex: new RedisTagIndex({
+        client: second,
+        prefix: 'atomic-late:index',
+        authoritativeValuePrefix: 'atomic-late:value:',
+        atomicValueWrites: true
+      })
+    })
+    const run = client.eval.bind(client)
+    let deliver!: () => void
+    const hold = new Promise<void>((resolve) => {
+      deliver = resolve
+    })
+    let lateWrite: Promise<unknown> | undefined
+    const dispatch = vi.spyOn(client, 'eval').mockImplementation((script, n, ...args) => {
+      if (script.includes('atomicValueWrites requires Redis 7')) {
+        lateWrite = hold.then(() => run(script, n, ...args))
+        return lateWrite
+      }
+      return run(script, n, ...args)
+    })
+    const errors = vi.fn()
+    stack.on('error', errors)
+    try {
+      await expect(stack.get('k', async () => 'late', { tags: ['origin-tag'] })).resolves.toBe('late')
+      expect(lateWrite).toBeDefined()
+      expect(errors).toHaveBeenCalledWith(expect.objectContaining({ operation: 'write' }))
+      await expect(layer.get('k')).resolves.toBeNull()
+      deliver()
+      await lateWrite
+      await expect(index.keysForTag('origin-tag')).resolves.toEqual(['k'])
+      await expect(layer.get('k')).resolves.toBe('late')
+      await other.invalidateByTag('origin-tag')
+      await expect(layer.get('k')).resolves.toBeNull()
+    } finally {
+      deliver()
+      await lateWrite?.catch(() => {})
+      dispatch.mockRestore()
+    }
+  })
+
+  realRedisTest.it('retries a retag when another CacheStack changed memberships after the snapshot', async () => {
+    const { client, layer, index, stack, valuePrefix, indexPrefix } = setup('atomic-contention')
+    const otherClient = client.duplicate()
+    const other = new CacheStack([new RedisLayer({ client: otherClient, prefix: valuePrefix })], {
+      tagIndex: new RedisTagIndex({
+        client: otherClient,
+        prefix: indexPrefix,
+        authoritativeValuePrefix: valuePrefix,
+        atomicValueWrites: true
+      })
+    })
+    await stack.set('k', 'original', { tags: ['old'] })
+    const readTags = client.smembers.bind(client)
+    vi.spyOn(client, 'smembers').mockImplementationOnce(async (key) => {
+      const snapshot = await readTags(key)
+      await other.set('k', 'competing', { tags: ['competing'] })
+      return snapshot
+    })
+    await stack.set('k', 'winner', { tags: ['winning'] })
+    await expect(layer.get('k')).resolves.toBe('winner')
+    await expect(index.keysForTag('old')).resolves.toEqual([])
+    await expect(index.keysForTag('competing')).resolves.toEqual([])
+    await expect(index.keysForTag('winning')).resolves.toEqual(['k'])
+  })
+
+  realRedisTest.it('does not fall back to SET if an ACL denies atomic membership updates', async () => {
+    const { client, layer, index, stack, valuePrefix, indexPrefix } = setup('atomic-acl')
+    await stack.set('k', 'old', { tags: ['old'] })
+    const username = 'layercache-atomic-no-srem'
+    await client.acl(
+      'SETUSER',
+      username,
+      'on',
+      'nopass',
+      'allkeys',
+      '+cluster',
+      '+info',
+      '+select',
+      '+eval',
+      '+type',
+      '+smembers',
+      '+set',
+      '+sadd',
+      '+del'
+    )
+    const restricted = client.duplicate({ username, password: undefined })
+    try {
+      const writer = new CacheStack([new RedisLayer({ client: restricted, prefix: valuePrefix })], {
+        tagIndex: new RedisTagIndex({
+          client: restricted,
+          prefix: indexPrefix,
+          authoritativeValuePrefix: valuePrefix,
+          atomicValueWrites: true
+        })
+      })
+      await expect(writer.set('k', 'new', { tags: ['new'] })).rejects.toThrow(/NOPERM.*SREM/)
+      await expect(layer.get('k')).resolves.toBe('old')
+      await expect(index.tagsForKey('k')).resolves.toEqual(['old'])
+      await expect(index.keysForTag('new')).resolves.toEqual([])
+    } finally {
+      restricted.disconnect()
+      await client.acl('DELUSER', username)
+    }
+  })
+
+  realRedisTest.it('does not change the existing value or tags when an index set has the wrong type', async () => {
+    const { client, layer, index, stack, indexPrefix } = setup('atomic-wrong-type')
+    await stack.set('k', 'old', { tags: ['old'] })
+    await client.set(`${indexPrefix}:tag:broken`, 'not a set')
+    await expect(stack.set('k', 'new', { tags: ['broken'] })).rejects.toThrow('WRONGTYPE')
+    await expect(layer.get('k')).resolves.toBe('old')
+    await expect(index.tagsForKey('k')).resolves.toEqual(['old'])
   })
 })

@@ -44,7 +44,11 @@ import { captureConditionalDelete, supportsConditionalDelete } from './internal/
 import { FailureBackoff } from './internal/FailureBackoff'
 import { FetchRateLimiter } from './internal/FetchRateLimiter'
 import { MetricsCollector } from './internal/MetricsCollector'
-import { removeAfterCacheDelete, validateRedisTagIndexAuthority } from './internal/RedisTagIndexAuthority'
+import {
+  connectAtomicRedisWriter,
+  removeAfterCacheDelete,
+  validateRedisTagIndexAuthority
+} from './internal/RedisTagIndexAuthority'
 import { isStoredValueEnvelope, resolveStoredValue } from './internal/StoredValue'
 import { TtlResolver } from './internal/TtlResolver'
 import { TagIndex } from './invalidation/TagIndex'
@@ -163,6 +167,7 @@ export class CacheStack extends EventEmitter {
   private readonly logger: CacheLogger
   private readonly tagIndex: CacheTagIndex
   private readonly authoritativeRedisPruning: boolean
+  private readonly atomicRedisWrites: boolean
   private readonly keyDiscovery: CacheKeyDiscovery
   private readonly fetchRateLimiter = new FetchRateLimiter()
   private readonly snapshotSerializer = new JsonSerializer()
@@ -247,8 +252,12 @@ export class CacheStack extends EventEmitter {
         await this.handleLayerFailure(layer, operation, error)
       }
     })
+    const atomicRedisWriter =
+      authoritativeRedis && this.layers[0] ? connectAtomicRedisWriter(this.tagIndex, this.layers[0]) : undefined
+    this.atomicRedisWrites = atomicRedisWriter !== undefined
     this.layerWriter = new CacheStackLayerWriter({
       layers: this.layers,
+      atomicRedisWriter,
       maintenance: this.maintenance,
       shouldSkipLayer: (layer) => this.shouldSkipLayer(layer),
       shouldWriteBehind: (layer) => this.shouldWriteBehind(layer),
@@ -1277,7 +1286,7 @@ export class CacheStack extends EventEmitter {
         if (layer === forgivingLayer) acknowledged = true
       }
     )
-    if (forgivingLayer && this.shouldSkipLayer(forgivingLayer)) {
+    if (forgivingLayer && this.shouldSkipLayer(forgivingLayer) && !this.atomicRedisWrites) {
       // A concurrent failure may put Redis into cooldown after the write succeeded.
       // Do not leave our acknowledged payload without its memberships.
       if (committed && acknowledged) await this.cleanupFailedOriginStore(forgivingLayer, key, writeId)
@@ -1288,18 +1297,20 @@ export class CacheStack extends EventEmitter {
       return false
     }
     if (this.failureBackoff) await this.failureBackoff.clear(key)
-    try {
-      if (resolvedOptions?.tags) {
-        await this.tagIndex.track(key, resolvedOptions.tags)
-      } else {
-        await this.tagIndex.touch(key)
+    if (!this.atomicRedisWrites) {
+      try {
+        if (resolvedOptions?.tags) {
+          await this.tagIndex.track(key, resolvedOptions.tags)
+        } else {
+          await this.tagIndex.touch(key)
+        }
+      } catch (error) {
+        if (!forgivingLayer) throw error
+        // An index failure must not fail the origin result or evict a newer write.
+        await this.cleanupFailedOriginStore(forgivingLayer, key, writeId)
+        await this.handleLayerFailure(forgivingLayer, 'origin-index-store', error)
+        return false
       }
-    } catch (error) {
-      if (!forgivingLayer) throw error
-      // An index failure must not fail the origin result or evict a newer write.
-      await this.cleanupFailedOriginStore(forgivingLayer, key, writeId)
-      await this.handleLayerFailure(forgivingLayer, 'origin-index-store', error)
-      return false
     }
 
     this.metricsCollector.increment('sets')
@@ -1330,42 +1341,55 @@ export class CacheStack extends EventEmitter {
       ...entry,
       options: this.resolveContextOptions(entry.key, 'value', entry.value, entry.options)
     }))
-    const { clearEpoch, entryEpochs } = await this.layerWriter.writeBatch(resolvedEntries)
+    const { clearEpoch, entryEpochs, acknowledgedEntries, failure } = await this.layerWriter.writeBatch(resolvedEntries)
     if (clearEpoch !== this.maintenance.currentClearEpoch()) {
+      if (failure) throw failure.error
       return
     }
 
-    const failureBackoff = this.failureBackoff
-    if (failureBackoff) {
-      const committedKeys = [...entryEpochs].filter(
-        ([key, epoch]) => !this.maintenance.isWriteOutdated(key, clearEpoch, epoch)
-      )
-      await Promise.all(committedKeys.map(([key]) => failureBackoff.clear(key)))
-    }
-
-    for (const entry of resolvedEntries) {
-      if (this.maintenance.isWriteOutdated(entry.key, clearEpoch, entryEpochs.get(entry.key))) {
-        continue
-      }
-      if (entry.options?.tags) {
-        await this.tagIndex.track(entry.key, entry.options.tags)
-      } else {
-        await this.tagIndex.touch(entry.key)
+    try {
+      const isCurrent = (key: string) => !this.maintenance.isWriteOutdated(key, clearEpoch, entryEpochs.get(key))
+      const accountedEntries = acknowledgedEntries
+        ? resolvedEntries.filter((entry) => acknowledgedEntries.has(entry))
+        : resolvedEntries
+      const failureBackoff = this.failureBackoff
+      if (failureBackoff) {
+        const committedKeys = new Set(accountedEntries.map((entry) => entry.key).filter(isCurrent))
+        await Promise.all([...committedKeys].map((key) => failureBackoff.clear(key)))
       }
 
-      this.metricsCollector.increment('sets')
-      this.logger.debug?.('set', { key: entry.key, kind: 'value', tags: entry.options?.tags })
-      this.emit('set', { key: entry.key, kind: 'value', tags: entry.options?.tags })
-    }
+      const notifiedKeys = new Set<string>()
+      for (const entry of accountedEntries) {
+        if (!isCurrent(entry.key)) continue
+        if (!this.atomicRedisWrites) {
+          if (entry.options?.tags) {
+            await this.tagIndex.track(entry.key, entry.options.tags)
+          } else {
+            await this.tagIndex.touch(entry.key)
+          }
+        }
 
-    if (this.shouldBroadcastL1Invalidation()) {
-      await this.publishInvalidation({
-        scope: 'keys',
-        keys: entries.map((entry) => entry.key),
-        sourceId: this.instanceId,
-        operation: 'write'
-      })
+        this.metricsCollector.increment('sets')
+        this.logger.debug?.('set', { key: entry.key, kind: 'value', tags: entry.options?.tags })
+        this.emit('set', { key: entry.key, kind: 'value', tags: entry.options?.tags })
+        notifiedKeys.add(entry.key)
+      }
+
+      const broadcastKeys = acknowledgedEntries
+        ? [...notifiedKeys].filter(isCurrent)
+        : entries.map((entry) => entry.key)
+      if ((!acknowledgedEntries || broadcastKeys.length > 0) && this.shouldBroadcastL1Invalidation()) {
+        await this.publishInvalidation({
+          scope: 'keys',
+          keys: broadcastKeys,
+          sourceId: this.instanceId,
+          operation: 'write'
+        })
+      }
+    } catch (accountingError) {
+      if (!failure) throw accountingError
     }
+    if (failure) throw failure.error
   }
 
   private resolveFreshTtl(
