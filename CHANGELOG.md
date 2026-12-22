@@ -7,7 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.1.0] — 2026-12-22
+
 ### Added
+
+- Add a resumable, page-bounded `layercache prune-tag-index` command for operator-scheduled cold-shard cleanup of missing value memberships. Requires explicit disjoint index and value prefixes, a standalone authoritative Redis primary with write-through, and `--force`. No automatic scheduling or payload deletion. (#140, #144)
 
 - Add optional atomic Redis value and tag writes for authoritative standalone/Sentinel write-through caches on Redis 7+, covering origin fills, `set`, and each `mset` entry. (#141)
 
