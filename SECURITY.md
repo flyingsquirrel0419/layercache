@@ -47,7 +47,7 @@ layercache has these protections:
 - **Structured cache-key separation.** Versioned keys reject forged native type tags, so a plain object cannot share a key with `Date`, `URL`, `RegExp`, `Map`, or `Set` values.
 - **Stale-write fencing.** Each key has an epoch that only increases, and single and bulk writes share one order. A delayed write cannot restore an invalidated key, and a delayed cleanup cannot delete a newer value.
 - **Playground message isolation.** User code in the playground cannot reach the function that sends trusted messages from the worker.
-- **Disk payload protection.** With `encryptionKey` or `signingKey` set, DiskLayer rejects plaintext entries unless you enable `allowLegacyPlaintext` for a migration.
+- **Disk payload protection.** With `encryptionKey` or `signingKey` set, DiskLayer rejects unprotected plaintext entries unless you enable `allowLegacyPlaintext` for a migration. `signingKey` detects changes but does not encrypt, so signed entries are still readable on disk.
 - **Telemetry key redaction.** The OpenTelemetry plugin exports hashed cache keys by default. Raw keys are opt-in.
 - **Signed invalidation messages.** With `signingSecret`, RedisInvalidationBus signs and verifies pub/sub messages with HMAC-SHA256. Without it, the bus logs a warning if you configured a logger.
 - **Sharded Redis tag indexes.** RedisTagIndex uses 16 known-key shards by default, so writes do not all hit one set. A CLI command migrates older single-set data.

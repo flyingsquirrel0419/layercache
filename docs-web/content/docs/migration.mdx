@@ -253,7 +253,7 @@ await cache.clear()
 
 ### Key differences
 
-#### Backfill on every read
+#### Backfill on every read {#auto-backfill}
 
 In node-cache-manager, `wrap()` fills L1 after an L2 hit, but `get()` does not:
 
@@ -269,7 +269,7 @@ const value = await cache.get('key')
 // The next request hits L1
 ```
 
-#### Stampede prevention across instances
+#### Stampede prevention across instances {#stampede-prevention}
 
 In node-cache-manager, concurrent `wrap()` calls for a key share one fetch within a process. Layercache does the same by default, and can also share the fetch across instances:
 
@@ -365,7 +365,7 @@ const user = await cache.get('user:123', () => fetchUser(123))
 
 ### Key differences
 
-#### Multi-layer stacks
+#### Multi-layer stacks {#multi-layer-is-native}
 
 keyv requires plugins:
 
@@ -417,7 +417,6 @@ Layercache:
 const userCache = cache.namespace('users')
 const postCache = cache.namespace('posts')
 
-// Full CacheStack API on namespaces
 await userCache.set('123', data)  // Stored as "users:123"
 await userCache.clear()           // Only deletes "users:*"
 ```
@@ -472,7 +471,7 @@ Layercache uses numeric milliseconds:
 const cache = new CacheStack([new MemoryLayer({ ttl: 3_600_000 })])
 ```
 
-#### More than two layers
+#### More than two layers {#multi-layer-orchestration}
 
 cacheable has a primary and a secondary store:
 
@@ -490,7 +489,7 @@ const cache = new CacheStack([
 ])
 ```
 
-#### Sync between instances
+#### Sync between instances {#distributed-consistency}
 
 cacheable sends each set and delete to the other instances through a Qified message provider:
 
@@ -513,7 +512,7 @@ const cache = new CacheStack([/* ... */], {
 })
 ```
 
-#### Stampede prevention across instances
+#### Stampede prevention across instances {#stampede-prevention-1}
 
 In cacheable, concurrent `getOrSet()` and `wrap()` calls for a key share one fetch within a process. Layercache does the same by default, and can also share the fetch across instances with a `RedisSingleFlightCoordinator`.
 
@@ -773,7 +772,7 @@ if (!value) {
 const value = await cache.get('key', fetcher)
 ```
 
-## Get help
+## Get help {#need-help}
 
 If something does not work during migration:
 

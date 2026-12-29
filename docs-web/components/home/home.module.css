@@ -75,10 +75,12 @@
 }
 
 .tokKeyword { color: var(--shiki-token-keyword); }
-.tokString { color: var(--shiki-token-string); }
-.tokNumber { color: var(--shiki-token-constant); }
+.tokString { color: #1f7a34; }
+.tokNumber { color: #1768b8; }
 .tokFn { color: var(--shiki-token-function); }
 .tokComment { color: var(--rp-c-text-2); }
+:global(html.dark) .tokString { color: var(--shiki-token-string); }
+:global(html.dark) .tokNumber { color: var(--shiki-token-constant); }
 
 .actions {
   display: flex;
@@ -98,7 +100,7 @@
 
 /* Two classes, so the color beats `.landing a`. */
 .landing .ctaPrimary {
-  background: var(--rp-c-brand-dark);
+  background: var(--rp-c-brand-darker);
   border-color: transparent;
   color: #fff;
 }
@@ -115,7 +117,7 @@
   }
 
   .landing .ctaPrimary:hover {
-    background: var(--rp-c-brand-darker);
+    background: color-mix(in srgb, var(--rp-c-brand-darker), #000 15%);
   }
 
   .ctaGhost:hover {

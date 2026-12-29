@@ -20,7 +20,7 @@
 
 .runButton {
   align-items: center;
-  background: var(--rp-c-brand-dark);
+  background: var(--rp-c-brand-darker);
   border-radius: 6px;
   color: #fff;
   cursor: pointer;
@@ -50,7 +50,7 @@
 
 @media (hover: hover) {
   .runButton:not(:disabled):hover {
-    background: var(--rp-c-brand-darker);
+    background: color-mix(in srgb, var(--rp-c-brand-darker), #000 15%);
   }
 
   .resultTabButton:hover {
@@ -212,7 +212,11 @@
 }
 
 .logLineCache {
-  color: var(--rp-c-brand);
+  color: var(--rp-c-brand-darker);
+}
+
+:global(html.dark) .logLineCache {
+  color: var(--rp-c-brand-light);
 }
 
 .logTimestamp {

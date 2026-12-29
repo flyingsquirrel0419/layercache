@@ -524,7 +524,7 @@ $ layercache inspect --redis redis://localhost:6379 --key "missing"
 }
 ```
 
-## Recommendations
+## Recommendations {#best-practices}
 
 ### 1. Use specific patterns
 
@@ -575,7 +575,7 @@ For slow Redis instances, set connection timeouts:
 # Adjust by modifying Redis client options in your scripts
 ```
 
-## CI/CD
+## CI/CD {#integration-with-cicd}
 
 ### GitHub Actions
 
@@ -655,7 +655,7 @@ for pattern in user:* session:* config:*; do
 done
 ```
 
-### Monitor with Grafana
+### Monitor with Grafana {#monitoring-with-grafana}
 
 Export stats to Prometheus via a cron job:
 

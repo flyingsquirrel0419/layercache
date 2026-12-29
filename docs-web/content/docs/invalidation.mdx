@@ -458,7 +458,7 @@ Server A                        Redis                          Server B
 
 ---
 
-## Recommendations
+## Recommendations {#best-practices}
 
 ### 1. Use tags for related data
 
@@ -488,7 +488,7 @@ await cache.invalidateByPrefix('tenant:acme:')  // Fast trie lookup
 cache.bumpGeneration()  // Invalidates everything immediately
 ```
 
-### 4. Avoid broad patterns
+### 4. Avoid broad patterns {#4-avoid-overly-broad-patterns}
 
 ```ts
 // BAD: Too broad

@@ -22,7 +22,7 @@
   margin: 24px 0;
   padding: 8px 16px;
   border-radius: 8px;
-  background: var(--rp-c-brand-dark);
+  background: var(--rp-c-brand-darker);
   color: #fff;
   font: inherit;
   font-weight: 600;
@@ -33,7 +33,7 @@
 .run:focus-visible, .link:focus-visible { outline: 2px solid var(--rp-c-text-1); outline-offset: 4px; }
 
 @media (hover: hover) {
-  .run:not(:disabled):hover { background: var(--rp-c-brand-darker); }
+  .run:not(:disabled):hover { background: color-mix(in srgb, var(--rp-c-brand-darker), #000 15%); }
 }
 
 .grid {

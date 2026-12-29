@@ -3,7 +3,7 @@ title: "Resilience"
 description: "Handle failing cache layers and origins with graceful degradation and circuit breakers"
 ---
 
-# Resilience
+# Resilience {#resilience-features}
 
 These options control what happens when a cache layer or the origin fails.
 
@@ -640,7 +640,7 @@ a shared fetch if a foreground request is still waiting for it. Pass the
 fetcher’s `signal` to your origin client so it can stop when the shared
 fetch itself is cancelled.
 
-## Recommendations
+## Recommendations {#best-practices}
 
 ### 1. Enable graceful degradation
 

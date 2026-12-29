@@ -398,7 +398,7 @@ const getUser = cache.wrap(
 
 #### `cache.namespace(prefix): CacheNamespace`
 
-Returns a view of the cache with the same methods. Its `clear()` deletes only `prefix:*` keys.
+Returns a view of the cache with the methods that read, write, and invalidate keys. Its `clear()` deletes only `prefix:*` keys.
 
 ```ts
 const users = cache.namespace('users')
@@ -663,7 +663,7 @@ new DiskLayer({
 
 Encryption also detects changed files, so you do not need a `signingKey` when you set `encryptionKey`.
 
-With `encryptionKey` or `signingKey` set, DiskLayer rejects older plaintext entries. Use `allowLegacyPlaintext: true` only while you migrate them:
+With `encryptionKey` or `signingKey` set, DiskLayer rejects older unprotected entries. Use `allowLegacyPlaintext: true` only while you migrate them:
 
 ```ts
 new DiskLayer({

@@ -47,7 +47,7 @@ const memoryLayer = new MemoryLayer({
 
 ### Eviction policies
 
-#### LRU (least recently used)
+#### LRU (least recently used) {#lru-least-recently-used---default}
 
 The default. Evicts the entries that have gone unread the longest. It suits most workloads.
 
@@ -296,7 +296,7 @@ new DiskLayer({
 })
 ```
 
-With either one set, DiskLayer rejects older plaintext entries. Use `allowLegacyPlaintext: true` only while you migrate them:
+With either one set, DiskLayer rejects older unprotected entries. Use `allowLegacyPlaintext: true` only while you migrate them:
 
 ```ts
 new DiskLayer({
@@ -591,7 +591,7 @@ class S3Layer implements CacheLayer {
 }
 ```
 
-### Recommendations
+### Recommendations {#best-practices}
 
 1. **Implement the bulk methods.** `getMany`, `setMany`, and `deleteMany` replace one call per key with one call per batch.
 

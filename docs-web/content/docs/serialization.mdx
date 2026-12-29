@@ -3,7 +3,7 @@ title: "Serialization and compression"
 description: "Configure data serialization and compression for cache layers"
 ---
 
-# Serialization and compression
+# Serialization and compression {#serialization--compression}
 
 Choose how cache layers turn values into bytes and whether they compress them.
 
@@ -588,7 +588,7 @@ const redis = new RedisLayer({
 
 ---
 
-## Recommendations
+## Recommendations {#best-practices}
 
 ### 1. Use MessagePack for large data
 
@@ -626,7 +626,7 @@ const redis = new RedisLayer({
 })
 ```
 
-### 4. Set a compression threshold
+### 4. Set a compression threshold {#4-set-compression-threshold-appropriately}
 
 ```ts
 // GOOD: Avoid compressing small values

@@ -94,6 +94,8 @@ cacheable may be enough for:
 
 [BentoCache](https://bentocache.dev) (v1.6.1) is a TypeScript caching library with two tiers, a local L1 and a remote L2. It has many drivers and an official AdonisJS package. Of the libraries here, it is the closest to layercache.
 
+<a id="where-bentocache-shines"></a>
+
 ### What BentoCache adds
 
 - **More drivers.** Supports Redis, memory, the file system, DynamoDB, and SQL databases (SQLite, MySQL, PostgreSQL, and MSSQL) through Knex, Kysely, and Orchid. That is more backends than layercache.
@@ -106,6 +108,8 @@ cacheable may be enough for:
 - **Binary bus encoding.** Bus messages use a binary format, which takes less bandwidth than JSON.
 - **Grafana dashboard.** Includes a Grafana dashboard for its Prometheus metrics.
 - **Driver tests.** Includes `bentocache/test_suite` to test custom drivers.
+
+<a id="where-layercache-goes-further"></a>
 
 ### What layercache adds
 
@@ -131,6 +135,8 @@ cacheable may be enough for:
 - **Write-behind.** Batches writes to non-local layers at an interval you set.
 - **Fetcher rate limiting.** Limits fetches with a token bucket, globally, per key, or per fetcher.
 - **Negative caching.** Caches misses with a short TTL.
+
+<a id="when-bentocache-might-be-enough"></a>
 
 ### When BentoCache may be enough
 

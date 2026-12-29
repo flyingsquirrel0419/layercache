@@ -271,7 +271,7 @@ Keeps one tag index for all servers in Redis sets.
 3. When you invalidate a tag, the index returns all keys in that set.
 4. Layercache deletes the keys and publishes the invalidations.
 
-### Sharding
+### Sharding {#sharding-for-scale}
 
 The tag index splits its set of known keys across several Redis keys, so writes do not all hit one key.
 

@@ -1,8 +1,18 @@
-/* Flat brand color for the hero name and main button, in both color schemes. */
+/* Flat brand color for the hero name, in both color schemes. */
 :root,
 html.dark {
   --rp-home-hero-title-bg: var(--rp-c-brand-dark);
   --rp-home-background-bg: none;
+}
+
+/* Darker than the hero name, so the white label is readable. */
+.rp-button--brand {
+  background: var(--rp-c-brand-darker);
+}
+
+.rp-button--brand:hover {
+  background: color-mix(in srgb, var(--rp-c-brand-darker), #000 15%);
+  opacity: 1;
 }
 
 /* Same side margin as the sections below the hero. */

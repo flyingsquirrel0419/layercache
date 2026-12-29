@@ -228,7 +228,7 @@ const user = await cache.get('user:123')
 
 - Multiple layers need no plugin. A read tries each layer in order and fills the ones that missed.
 - Pass a fetcher to `get()` and the cache handles misses.
-- `namespace()` returns a `CacheNamespace` with the same methods as the cache.
+- `namespace()` returns a `CacheNamespace` with the methods that read, write, and invalidate keys. Methods for the whole cache, such as `getStats()` and `disconnect()`, exist only on the `CacheStack`.
 
 ---
 
@@ -327,6 +327,8 @@ app.get('/cache/stats', createCacheStatsHandler(cache))
 ```
 
 ---
+
+<a id="need-help"></a>
 
 ## Get help
 
