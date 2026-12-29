@@ -63,7 +63,8 @@ export class CacheStackLayerWriter {
     writeOptions?: CacheWriteOptions,
     fence?: CacheWriteFence,
     writeId = createInstanceId(),
-    onLayerWriteAcknowledged?: (layer: CacheLayer) => void
+    onLayerWriteAcknowledged?: (layer: CacheLayer) => void,
+    fromOrigin = false
   ): Promise<boolean> {
     const now = Date.now()
     const clearEpoch = fence?.clearEpoch ?? this.options.maintenance.currentClearEpoch()
@@ -75,6 +76,7 @@ export class CacheStackLayerWriter {
     const deferredOperations: Array<{ layer: CacheLayer; operation: () => Promise<void> }> = []
 
     let acknowledged = false
+    const recoveredFailures: unknown[] = []
     const atomicWrite = this.options.atomicRedisWriter
     for (const layer of this.options.layers) {
       const operation = async () => {
@@ -98,10 +100,12 @@ export class CacheStackLayerWriter {
             )
           } else {
             await layer.set(entry.key, entry.value, entry.ttl)
+            acknowledged = true
             onLayerWriteAcknowledged?.(layer)
           }
         } catch (error) {
           await this.options.handleLayerFailure(layer, 'write', error)
+          if (!atomicWrite) recoveredFailures.push(error)
         }
       }
 
@@ -124,8 +128,9 @@ export class CacheStackLayerWriter {
       () => (atomicWrite && !acknowledged ? Promise.resolve() : this.deleteFromLayers(key, immediateLayers)),
       canStart
     )
+    const acceptedDeferred = deferredOperations.filter(({ layer }) => !this.options.shouldSkipLayer(layer))
     await Promise.all(
-      deferredOperations.map(({ layer, operation }) =>
+      acceptedDeferred.map(({ layer, operation }) =>
         this.options.enqueueWriteBehind(async () => {
           await this.options.maintenance.runFencedWrite(key, clearEpoch, keyEpoch, operation, () =>
             this.deleteFromLayers(key, [layer])
@@ -133,7 +138,16 @@ export class CacheStackLayerWriter {
         })
       )
     )
-    return committed && (!atomicWrite || acknowledged)
+    if (!committed || atomicWrite) return committed && acknowledged
+    if (this.options.maintenance.isWriteOutdated(key, clearEpoch, keyEpoch)) return false
+    const context = { key, action: kind === 'empty' ? 'negative-set' : 'set' }
+    if (recoveredFailures.length > 0) this.options.onWriteFailures(context, recoveredFailures)
+    if (acknowledged || acceptedDeferred.length > 0) return true
+    if (canStart?.() === false) return false
+    const failure = new AggregateError(recoveredFailures, `${context.action} failed for every cache layer`)
+    if (recoveredFailures.length === 0) this.options.onWriteFailures(context, [failure])
+    if (!fromOrigin) throw failure
+    return false
   }
 
   private async deleteFromLayers(key: string, layers: CacheLayer[]): Promise<void> {
@@ -157,9 +171,10 @@ export class CacheStackLayerWriter {
     const entriesByLayer = new Map<CacheLayer, CacheLayerSetManyEntry[]>()
     const atomicWrite = this.options.atomicRedisWriter
     const entryByLayerEntry = new Map<CacheLayerSetManyEntry, LayerBatchEntry>()
-    const acknowledgedEntries = atomicWrite ? new Set<LayerBatchEntry>() : undefined
+    const acknowledgedEntries = new Set<LayerBatchEntry>()
+    const recoveredFailures: unknown[] = []
     const immediateOperations: Array<() => Promise<void>> = []
-    const deferredOperations: Array<() => Promise<void>> = []
+    const deferredOperations: Array<{ entries: CacheLayerSetManyEntry[]; operation: () => Promise<void> }> = []
 
     for (const entry of entries) {
       const writeId = createInstanceId()
@@ -171,7 +186,7 @@ export class CacheStackLayerWriter {
         const layerEntry = this.buildLayerSetEntry(layer, entry.key, 'value', entry.value, entry.options, now, writeId)
         const bucket = entriesByLayer.get(layer) ?? []
         bucket.push(layerEntry)
-        if (atomicWrite) entryByLayerEntry.set(layerEntry, entry)
+        entryByLayerEntry.set(layerEntry, entry)
         entriesByLayer.set(layer, bucket)
       }
     }
@@ -187,9 +202,17 @@ export class CacheStackLayerWriter {
         if (activeEntries.length === 0) {
           return
         }
+        const layerAcknowledged = new Set<LayerBatchEntry>()
+        const acknowledge = (entry: CacheLayerSetManyEntry) => {
+          const original = entryByLayerEntry.get(entry)
+          if (original) {
+            acknowledgedEntries.add(original)
+            layerAcknowledged.add(original)
+          }
+        }
         let failure: { error: unknown } | undefined
         try {
-          if (atomicWrite && acknowledgedEntries) {
+          if (atomicWrite) {
             // Preserve order for duplicate keys and commit each value/tag pair independently.
             for (const entry of activeEntries) {
               const original = entryByLayerEntry.get(entry)
@@ -201,18 +224,28 @@ export class CacheStackLayerWriter {
                 original.options?.tags,
                 () => !this.options.maintenance.isWriteOutdated(entry.key, clearEpoch, entryEpochs.get(entry.key))
               )
-              if (committed) acknowledgedEntries.add(original)
+              if (committed) acknowledge(entry)
             }
           } else if (layer.setMany) {
             await layer.setMany(activeEntries)
+            for (const entry of activeEntries) acknowledge(entry)
           } else {
-            await Promise.all(activeEntries.map((entry) => layer.set(entry.key, entry.value, entry.ttl)))
+            // Wait for every per-entry operation before reporting partial acknowledgment.
+            const results = await Promise.allSettled(
+              activeEntries.map(async (entry) => {
+                await layer.set(entry.key, entry.value, entry.ttl)
+                acknowledge(entry)
+              })
+            )
+            const rejected = results.find((result): result is PromiseRejectedResult => result.status === 'rejected')
+            if (rejected) throw rejected.reason
           }
         } catch (error) {
           try {
             await this.options.handleLayerFailure(layer, 'write', error)
+            if (!atomicWrite) recoveredFailures.push(error)
           } catch (reportedError) {
-            if (!acknowledgedEntries) throw reportedError
+            if (!atomicWrite) throw reportedError
             failure = { error: reportedError }
           }
         }
@@ -222,9 +255,9 @@ export class CacheStackLayerWriter {
         try {
           const staleKeys = new Set<string>()
           for (const entry of activeEntries) {
-            if (acknowledgedEntries) {
+            if (atomicWrite) {
               const original = entryByLayerEntry.get(entry)
-              if (!original || !acknowledgedEntries.has(original)) continue
+              if (!original || !layerAcknowledged.has(original)) continue
             }
             if (this.options.maintenance.isWriteOutdated(entry.key, clearEpoch, entryEpochs.get(entry.key))) {
               staleKeys.add(entry.key)
@@ -238,7 +271,7 @@ export class CacheStackLayerWriter {
       }
 
       if (this.options.shouldWriteBehind(layer)) {
-        deferredOperations.push(operation)
+        deferredOperations.push({ entries: layerEntries, operation })
       } else {
         immediateOperations.push(operation)
       }
@@ -246,7 +279,7 @@ export class CacheStackLayerWriter {
 
     const keys = entries.map((entry) => entry.key)
     const writeImmediate = () => this.executeLayerOperations(immediateOperations, { key: 'batch', action: 'mset' })
-    if (acknowledgedEntries) {
+    if (atomicWrite) {
       try {
         await this.options.maintenance.runSerializedWrites(keys, writeImmediate)
         return { clearEpoch, entryEpochs, acknowledgedEntries }
@@ -258,13 +291,27 @@ export class CacheStackLayerWriter {
     }
     await this.options.maintenance.runSerializedWrites(keys, writeImmediate)
     await Promise.all(
-      deferredOperations.map((operation) =>
-        this.options.enqueueWriteBehind(async () => {
+      deferredOperations.map(async ({ entries: queuedEntries, operation }) => {
+        await this.options.enqueueWriteBehind(async () => {
           await this.options.maintenance.runSerializedWrites(keys, operation)
         })
-      )
+        for (const entry of queuedEntries) {
+          const original = entryByLayerEntry.get(entry)
+          if (original) acknowledgedEntries.add(original)
+        }
+      })
     )
-    return { clearEpoch, entryEpochs }
+    const context = { key: 'batch', action: 'mset' }
+    if (recoveredFailures.length > 0) this.options.onWriteFailures(context, recoveredFailures)
+    const currentEntries = entries.filter(
+      (entry) => !this.options.maintenance.isWriteOutdated(entry.key, clearEpoch, entryEpochs.get(entry.key))
+    )
+    if (currentEntries.length > 0 && !currentEntries.some((entry) => acknowledgedEntries.has(entry))) {
+      const failure = new AggregateError(recoveredFailures, 'mset failed for every cache layer')
+      if (recoveredFailures.length === 0) this.options.onWriteFailures(context, [failure])
+      return { clearEpoch, entryEpochs, acknowledgedEntries, failure: { error: failure } }
+    }
+    return { clearEpoch, entryEpochs, acknowledgedEntries }
   }
 
   private async deleteKeysFromLayer(keys: string[], layer: CacheLayer): Promise<void> {
@@ -282,7 +329,6 @@ export class CacheStackLayerWriter {
 
     const results = await Promise.allSettled(operations.map((operation) => operation()))
     const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected')
-    const degraded = results.filter((result): result is PromiseFulfilledResult<void> => result.status === 'fulfilled')
     if (failures.length === 0) {
       return
     }
@@ -292,8 +338,8 @@ export class CacheStackLayerWriter {
       failures.map((failure) => failure.reason)
     )
 
-    // Throw when every layer either rejected or was fulfilled via graceful degradation
-    // (handleLayerFailure returns null without re-throwing). Both paths indicate actual failure.
+    // Rejected operations retain the selected write policy. Recovered failures
+    // and skipped writes are accounted for separately by the caller.
     if (failures.length === operations.length) {
       throw new AggregateError(
         failures.map((failure) => failure.reason),

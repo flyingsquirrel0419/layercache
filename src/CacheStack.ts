@@ -1284,7 +1284,8 @@ export class CacheStack extends EventEmitter {
       writeId,
       (layer) => {
         if (layer === forgivingLayer) acknowledged = true
-      }
+      },
+      fromOrigin
     )
     if (forgivingLayer && this.shouldSkipLayer(forgivingLayer) && !this.atomicRedisWrites) {
       // A concurrent failure may put Redis into cooldown after the write succeeded.
