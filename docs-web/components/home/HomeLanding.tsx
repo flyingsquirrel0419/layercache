@@ -7,25 +7,25 @@ const CAPABILITIES = [
   {
     title: "Multi-layer stack",
     detail:
-      "Memory, Redis, disk, and Memcached share one read-through interface with automatic backfill.",
+      "Memory, Redis, disk, and Memcached work behind one API. A hit in a lower layer refills the ones above.",
     link: "/docs/layers",
   },
   {
     title: "Single-flight fetches",
     detail:
-      "Concurrent callers collapse into one fetch locally, with Redis leases for distributed coordination.",
+      "Concurrent requests for the same key share one fetch. A Redis lock extends this across processes.",
     link: "/docs/resilience",
   },
   {
     title: "Invalidation",
     detail:
-      "Expire by tag, prefix, pattern, or namespace without throwing away stale fallback state.",
+      "Delete keys by tag, prefix, or pattern, or expire them and keep serving the old values as stale.",
     link: "/docs/invalidation",
   },
   {
     title: "Resilience and metrics",
     detail:
-      "Circuit breakers, timeout controls, Prometheus metrics, OpenTelemetry spans, and CLI inspection.",
+      "Circuit breakers and timeouts for failing origins. Prometheus metrics, OpenTelemetry spans, and a CLI.",
     link: "/docs/observability",
   },
   {

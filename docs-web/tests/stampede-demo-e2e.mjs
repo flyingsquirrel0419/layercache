@@ -26,7 +26,7 @@ try {
     await checkCounts();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     assert.deepEqual(errors, []);
-    assert.equal(new URL(await page.getByRole("link", { name: "Explore the code playground" }).evaluate((a) => a.href)).pathname, "/playground");
+    assert.equal(new URL(await page.getByRole("link", { name: "Open the playground" }).evaluate((a) => a.href)).pathname, "/playground");
     console.log(`Stampede demo at ${width}px: 100 vs 1 origin calls on both runs`);
     await page.close();
   }

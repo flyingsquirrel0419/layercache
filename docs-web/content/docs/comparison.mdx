@@ -1,26 +1,28 @@
 ---
 title: "Comparison"
-description: "Feature comparison across Layercache and alternative caching libraries"
+description: "Compare Layercache with other Node.js caching libraries"
 ---
 
 | Feature | Layercache | BentoCache | node-cache-manager | keyv | cacheable |
 | --- | --- | --- | --- | --- | --- |
-| Multi-layer stacking | yes | partial | partial | partial | no |
-| Stampede prevention | yes | partial | no | no | yes |
+| Multi-layer stacking | yes | partial | partial | partial | partial |
+| Stampede prevention | yes | partial | partial | no | partial |
 | Tag invalidation | yes | yes | no | no | yes |
 | Pattern invalidation | yes | no | no | no | no |
-| Stale-while-revalidate | yes | yes | yes | no | yes |
+| Stale-while-revalidate | yes | yes | no | no | no |
 | Circuit breaker | yes | yes | no | no | no |
 | Write-behind | yes | no | no | no | no |
 | Adaptive TTL | yes | no | no | no | no |
 | Generation versioning | yes | no | no | no | no |
 | Negative caching | yes | no | no | no | no |
-| Per-layer TTL | yes | yes | no | no | no |
+| Per-layer TTL | yes | no | yes | no | yes |
 | Distributed single-flight | yes | no | no | no | no |
-| Cross-server invalidation | yes | yes | no | no | no |
+| Cross-server invalidation | yes | yes | no | no | yes |
 | Snapshot persistence | yes | no | no | no | no |
 | Memcached support | yes | no | yes | yes | no |
 | Disk layer | yes | yes | no | no | no |
 | Prometheus metrics | yes | yes | no | no | no |
-| OpenTelemetry | yes | no | no | no | no |
+| OpenTelemetry | yes | yes | no | no | no |
 | Admin CLI | yes | no | no | no | no |
+
+Partial stampede prevention means that concurrent requests share a fetch within one process, but not across instances. This page compares BentoCache 1.6, node-cache-manager 7, and cacheable 2.6.

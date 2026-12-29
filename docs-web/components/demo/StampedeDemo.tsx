@@ -45,8 +45,8 @@ export function StampedeDemo() {
   return (
     <section className={`${styles.demo} rp-not-doc`} aria-label="Stampede demo">
       <p className={styles.intro}>
-        When a popular key expires, every caller can rush to fetch it again.
-        Run the same burst with and without Layercache’s single-flight guard.
+        When a popular key expires, every caller can try to fetch it again at once.
+        This demo sends 100 requests with and without Layercache’s single-flight guard.
       </p>
       <button
         className={styles.run}
@@ -87,9 +87,9 @@ export function StampedeDemo() {
       </p>
       <p className={styles.note}>
         Runs Layercache’s real single-flight guard against a simulated origin in this browser.
-        This is a same-key, single-process demo, not a Redis or latency benchmark.
+        All requests use the same key in one process. It does not measure Redis or latency.
       </p>
-      <a className={styles.link} href="./playground">Explore the code playground</a>
+      <a className={styles.link} href="./playground">Open the playground</a>
     </section>
   );
 }

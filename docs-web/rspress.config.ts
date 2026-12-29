@@ -35,7 +35,7 @@ export default defineConfig({
   root: "content",
   base: BASE_PATH,
   title: "Layercache",
-  description: "Production-ready multi-layer caching for Node.js",
+  description: "Multi-layer caching for Node.js",
   icon: "/icon.svg",
   logo: "/icon.svg",
   logoText: "Layercache",
@@ -77,7 +77,7 @@ export default defineConfig({
               link: withBase("/docs/"),
             },
             {
-              text: "Getting Started",
+              text: "Getting started",
               link: withBase("/docs/getting-started"),
             },
             {
@@ -95,17 +95,17 @@ export default defineConfig({
               link: withBase("/docs/tutorial"),
             },
             {
-              text: "Migration Guide",
+              text: "Migration guide",
               link: withBase("/docs/migration"),
             },
             {
-              text: "CLI Tool",
+              text: "CLI",
               link: withBase("/docs/cli"),
             },
           ],
         },
         {
-          text: "API Reference",
+          text: "API reference",
           collapsible: true,
           items: [
             {
@@ -113,7 +113,7 @@ export default defineConfig({
               link: withBase("/docs/api"),
             },
             {
-              text: "Cache Layers",
+              text: "Cache layers",
               link: withBase("/docs/layers"),
             },
             {

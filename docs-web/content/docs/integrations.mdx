@@ -1,9 +1,9 @@
 ---
-title: "Framework Integrations"
+title: "Framework integrations"
 description: "Integrate Layercache with Express, Fastify, Hono, NestJS, tRPC, GraphQL, and OpenTelemetry"
 ---
 
-Layercache provides first-class integrations with popular Node.js frameworks and observability tools. Each integration is designed to be lightweight, type-safe, and minimal in configuration.
+Layercache includes middleware or wrappers for Express, Fastify, Hono, tRPC, GraphQL, and OpenTelemetry. NestJS uses `CacheStack` directly.
 
 ## Express
 
@@ -15,7 +15,7 @@ The Express middleware caches JSON responses from your route handlers.
 npm install layercache@latest
 ```
 
-### Basic Usage
+### Basic usage
 
 ```tsx
 import express from 'express'
@@ -44,7 +44,7 @@ app.get('/api/users',
 app.listen(3000)
 ```
 
-### Custom Cache Keys
+### Custom cache keys
 
 ```tsx
 app.get('/api/users/:id',
@@ -61,21 +61,21 @@ app.get('/api/users/:id',
 
 ### Options
 
-- `keyResolver` - Function to generate cache keys from requests
-- `methods` - HTTP methods to cache (default: `['GET']`)
-- `ttl` - Time-to-live in milliseconds
-- `tags` - Tags for invalidation
-- `allowPrivateCaching` - Allow implicit URL-based keys (default: false). This is shared URL-based caching, not per-user/private caching; never enable it for responses that vary by cookies, authorization headers, or authenticated user identity. Requests with common sensitive query parameters such as `access_token`, `api_key`, `apikey`, `auth`, `authorization`, `client_assertion`, `client_assertion_type`, `client_secret`, `code`, `credentials`, `id_token`, `jwt`, `password`, `private_key`, `refresh_token`, `secret`, `session`, `sessionid`, `session_id`, and `token` bypass implicit caching unless you provide a custom `keyResolver`. Requests carrying common authentication headers also bypass implicit caching unless you provide a custom `keyResolver`.
+- `keyResolver`: Function to generate cache keys from requests
+- `methods`: HTTP methods to cache (default: `['GET']`)
+- `ttl`: Time-to-live in milliseconds
+- `tags`: Tags for invalidation
+- `allowPrivateCaching`: Allow implicit URL-based keys (default: false). The cached response is shared by everyone who requests the URL. Never enable this for responses that vary by cookies, authorization headers, or user identity. Requests with sensitive query parameters such as `access_token`, `api_key`, `apikey`, `auth`, `authorization`, `client_assertion`, `client_assertion_type`, `client_secret`, `code`, `credentials`, `id_token`, `jwt`, `password`, `private_key`, `refresh_token`, `secret`, `session`, `sessionid`, `session_id`, and `token` bypass implicit caching unless you provide a custom `keyResolver`. Requests carrying common authentication headers also bypass implicit caching unless you provide a custom `keyResolver`.
 
-Only 2xx JSON responses are written to the cache. 3xx, 4xx, and 5xx responses still return to the client but are not cached.
+Only 2xx JSON responses are written to the cache. Other responses reach the client uncached.
 
-### Response Headers
+### Response headers
 
 The middleware adds `x-cache: HIT` or `x-cache: MISS` headers to responses.
 
 ## Fastify
 
-The Fastify plugin decorates your app with a cache instance and provides an optional stats endpoint.
+The Fastify plugin adds the cache to your app as a decorator. It can also add a stats endpoint.
 
 ### Installation
 
@@ -83,7 +83,7 @@ The Fastify plugin decorates your app with a cache instance and provides an opti
 npm install layercache@latest
 ```
 
-### Basic Usage
+### Basic usage
 
 ```tsx
 import Fastify from 'fastify'
@@ -112,15 +112,15 @@ fastify.get('/api/users', async (request, reply) => {
 
 ### Options
 
-- `exposeStatsRoute` - Enable stats endpoint (default: false)
-- `statsPath` - Path for stats endpoint (default: '/cache/stats')
-- `allowPublicStatsRoute` - Allow public access (default: false)
-- `authorizeStatsRoute` - Async authorization function
-- `unauthorizedStatusCode` - Status code for unauthorized (default: 403)
+- `exposeStatsRoute`: Enable stats endpoint (default: false)
+- `statsPath`: Path for stats endpoint (default: '/cache/stats')
+- `allowPublicStatsRoute`: Allow public access (default: false)
+- `authorizeStatsRoute`: Async authorization function
+- `unauthorizedStatusCode`: Status code for unauthorized (default: 403)
 
 ## Hono
 
-The Hono middleware caches JSON responses with minimal overhead.
+The Hono middleware caches JSON responses from your handlers.
 
 ### Installation
 
@@ -128,7 +128,7 @@ The Hono middleware caches JSON responses with minimal overhead.
 npm install layercache@latest
 ```
 
-### Basic Usage
+### Basic usage
 
 ```tsx
 import { Hono } from 'hono'
@@ -151,7 +151,7 @@ app.get('/api/users', async (c) => {
 })
 ```
 
-### Custom Cache Keys
+### Custom cache keys
 
 ```tsx
 app.get('/api/users/:id',
@@ -169,19 +169,19 @@ app.get('/api/users/:id',
 
 ### Options
 
-- `keyResolver` - Function to generate cache keys from Hono requests
-- `methods` - HTTP methods to cache (default: `['GET']`)
-- `ttl` - Time-to-live in milliseconds
-- `tags` - Tags for invalidation
-- `allowPrivateCaching` - Allow implicit URL-based keys (default: false). This is shared URL-based caching, not per-user/private caching; never enable it for responses that vary by cookies, authorization headers, or authenticated user identity. Requests with sensitive query parameters or common authentication headers bypass implicit caching unless you provide a custom `keyResolver`.
+- `keyResolver`: Function to generate cache keys from Hono requests
+- `methods`: HTTP methods to cache (default: `['GET']`)
+- `ttl`: Time-to-live in milliseconds
+- `tags`: Tags for invalidation
+- `allowPrivateCaching`: Allow implicit URL-based keys (default: false). The cached response is shared by everyone who requests the URL. Never enable this for responses that vary by cookies, authorization headers, or user identity. Requests with sensitive query parameters or common authentication headers bypass implicit caching unless you provide a custom `keyResolver`.
 
 Only 2xx JSON responses are written to the cache. The middleware also respects status set via `context.status(500)` before `context.json(body)`.
 
 ## NestJS
 
-Use `CacheStack` directly in your NestJS providers. Import from `layercache` — no separate package needed.
+Use `CacheStack` directly in your NestJS providers. Import it from `layercache`. You do not need a separate package.
 
-### Module Setup
+### Module setup
 
 ```tsx
 import { Module } from '@nestjs/common'
@@ -203,7 +203,7 @@ import Redis from 'ioredis'
 export class CacheModule {}
 ```
 
-### Async Configuration
+### Async configuration
 
 ```tsx
 import { Module } from '@nestjs/common'
@@ -230,7 +230,7 @@ import Redis from 'ioredis'
 export class CacheModule {}
 ```
 
-### Using in Services
+### Using in services
 
 ```tsx
 import { Injectable, Inject } from '@nestjs/common'
@@ -250,7 +250,7 @@ export class UsersService {
 }
 ```
 
-> **Note:** The separate `@cachestack/nestjs` package was removed in v1.3.2. Use `CacheStack` directly from `layercache`.
+> The separate `@cachestack/nestjs` package was removed in v1.3.2. Use `CacheStack` directly from `layercache`.
 
 ## tRPC
 
@@ -262,7 +262,7 @@ The tRPC middleware caches procedure results based on input arguments.
 npm install layercache@latest
 ```
 
-### Basic Usage
+### Basic usage
 
 ```tsx
 import { initTRPC } from '@trpc/server'
@@ -290,7 +290,7 @@ export const appRouter = t.router({
 })
 ```
 
-### Context-Aware Caching
+### Context-aware caching
 
 ```tsx
 const cacheMiddleware = createTrpcCacheMiddleware(cache, 'user', {
@@ -311,7 +311,7 @@ Cache resolver results with the GraphQL wrapper.
 npm install layercache@latest
 ```
 
-### Basic Usage
+### Basic usage
 
 ```tsx
 import { CacheStack, MemoryLayer, cacheGraphqlResolver } from 'layercache'
@@ -337,7 +337,7 @@ const resolvers = {
 }
 ```
 
-### With Tags
+### With tags
 
 ```tsx
 const resolvers = {
@@ -360,7 +360,7 @@ const resolvers = {
 
 ## OpenTelemetry
 
-Add distributed tracing to cache operations with OpenTelemetry integration.
+Create an OpenTelemetry span for each cache operation.
 
 ### Installation
 
@@ -368,7 +368,7 @@ Add distributed tracing to cache operations with OpenTelemetry integration.
 npm install layercache@latest @opentelemetry/api
 ```
 
-### Basic Setup
+### Basic setup
 
 ```tsx
 import { trace } from '@opentelemetry/api'
@@ -389,16 +389,16 @@ await cache.get('user:123', fetchUser)
 plugin.uninstall()
 ```
 
-### Span Attributes
+### Span attributes
 
 Each cache operation creates a span with the following attributes:
 
-- `layercache.key_hash` - SHA-256 hash of the cache key, included by default for key-based operations
-- `layercache.success` - Whether the operation succeeded
-- `layercache.result` - The result type (hit, miss, etc.)
+- `layercache.key_hash`: SHA-256 hash of the cache key, included by default for key-based operations
+- `layercache.success`: Whether the operation succeeded
+- `layercache.result`: The result type (hit, miss, etc.)
 - Error details if the operation failed
 
-Raw cache keys are not exported by default. Enable them only for trusted telemetry sinks:
+The plugin does not export raw cache keys by default. Enable them only for telemetry backends you trust:
 
 ```tsx
 const plugin = createOpenTelemetryPlugin(cache, tracer, {
@@ -406,7 +406,7 @@ const plugin = createOpenTelemetryPlugin(cache, tracer, {
 })
 ```
 
-### Custom Tracer
+### Custom tracer
 
 ```tsx
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node'
@@ -421,11 +421,11 @@ const tracer = trace.getTracer('my-app', '1.0.0')
 const plugin = createOpenTelemetryPlugin(cache, tracer)
 ```
 
-## Stats HTTP Handler
+## Stats HTTP handler
 
-Expose cache statistics via HTTP for monitoring dashboards.
+Serve cache statistics as JSON over HTTP.
 
-### Basic Usage
+### Basic usage
 
 ```tsx
 import { createCacheStatsHandler } from 'layercache'
@@ -441,7 +441,7 @@ const server = http.createServer(handler)
 server.listen(9090)
 ```
 
-### With Authorization
+### With authorization
 
 ```tsx
 const handler = createCacheStatsHandler(cache, {
@@ -453,7 +453,7 @@ const handler = createCacheStatsHandler(cache, {
 })
 ```
 
-### Public Access
+### Public access
 
 ```tsx
 const handler = createCacheStatsHandler(cache, {
@@ -461,7 +461,7 @@ const handler = createCacheStatsHandler(cache, {
 })
 ```
 
-### Response Format
+### Response format
 
 ```json
 {

@@ -9,8 +9,8 @@
 <h1 align="center">layercache</h1>
 
 <p align="center">
-  <strong>100 个并发请求。1 次数据库调用。始终如此。</strong><br>
-  <em>内置防缓存击穿的多层缓存（内存 → Redis → 磁盘）。</em>
+  <strong>用一个缓存 API 管理内存、Redis 和磁盘。</strong><br>
+  <em>同一个键的并发请求共享一次加载。</em>
 </p>
 
 <p align="center">
@@ -25,11 +25,11 @@
 
 <p align="center">
   <a href="https://flyingsquirrel0419.github.io/layercache">网站</a>&nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="#-快速开始">快速开始</a>&nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="#-性能">性能</a>&nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="#快速开始">快速开始</a>&nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="#性能">性能</a>&nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="../api.md">API 参考</a>&nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="#-框架集成">框架集成</a>&nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="#-横向对比">横向对比</a>&nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="#框架集成">框架集成</a>&nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="#横向对比">横向对比</a>&nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="../tutorial.md">教程</a>&nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="../migration-guide.md">迁移指南</a>
 </p>
@@ -140,23 +140,32 @@ Layers: MemoryLayer(ttl=60, maxSize=2000) + RedisLayer(ttl=300)
 <td>
 
 ```ts
-import { caching, multiCaching }
+import { createCache }
   from 'cache-manager'
-import { redisStore }
-  from 'cache-manager-redis-yet'
+import KeyvRedis from '@keyv/redis'
+import { CacheableMemory }
+  from 'cacheable'
+import { Keyv } from 'keyv'
 
-const mem = await caching('memory', {
-  max: 100,
-  ttl: 60 * 1000        // ms
+const cache = createCache({
+  stores: [
+    new Keyv({
+      store: new CacheableMemory({
+        lruSize: 100
+      }),
+      ttl: 60_000       // ms
+    }),
+    new Keyv({
+      store: new KeyvRedis(
+        'redis://localhost:6379'
+      ),
+      ttl: 300_000      // ms
+    })
+  ]
 })
-const red = await caching(redisStore, {
-  url: 'redis://localhost:6379',
-  ttl: 300 * 1000       // ms
-})
-const cache = multiCaching([mem, red])
 
-// 防击穿:  ❌
-// 自动回填:  ❌
+// 防击穿:  部分
+// 自动回填:  部分
 // 标签失效:  ❌
 ```
 
@@ -196,9 +205,9 @@ const cache = new CacheStack([
 
 |  | node-cache-manager | keyv | cacheable | BentoCache | **layercache** |
 |---|:---:|:---:|:---:|:---:|:---:|
-| 自动回填多层缓存 | 部分 | 插件 | -- | 部分 | **Yes** |
-| 缓存击穿保护 | -- | -- | -- | 部分 | **Yes** |
-| 标签失效 | -- | Yes | Yes | Yes | **Yes** |
+| 自动回填多层缓存 | 部分 | 插件 | 部分 | 部分 | **Yes** |
+| 缓存击穿保护 | 部分 | -- | 部分 | 部分 | **Yes** |
+| 标签失效 | -- | -- | Yes | Yes | **Yes** |
 | TypeScript 优先 | 部分 | Yes | Yes | Yes | **Yes** |
 | 事件钩子 | Yes | Yes | Yes | Yes | **Yes** |
 
@@ -207,12 +216,12 @@ const cache = new CacheStack([
 
 |  | node-cache-manager | keyv | cacheable | BentoCache | **layercache** |
 |---|:---:|:---:|:---:|:---:|:---:|
-| 自动回填多层缓存 | 部分 | 插件 | -- | 部分 | **Yes** |
-| 缓存击穿保护 | -- | -- | -- | 部分 | **Yes** |
+| 自动回填多层缓存 | 部分 | 插件 | 部分 | 部分 | **Yes** |
+| 缓存击穿保护 | 部分 | -- | 部分 | 部分 | **Yes** |
 | 分布式单飞 | -- | -- | -- | -- | **Yes** |
-| 标签失效 | -- | Yes | Yes | Yes | **Yes** |
-| 分布式标签 | -- | -- | -- | -- | **Yes** |
-| 跨实例 L1 刷新 | -- | -- | -- | Yes | **Yes** |
+| 标签失效 | -- | -- | Yes | Yes | **Yes** |
+| 分布式标签 | -- | -- | Yes | Yes | **Yes** |
+| 跨实例 L1 刷新 | -- | -- | Yes | Yes | **Yes** |
 | Stale-while-revalidate | -- | -- | -- | Yes | **Yes** |
 | 熔断器 | -- | -- | -- | Yes | **Yes** |
 | 优雅降级 | -- | -- | -- | Yes | **Yes** |
@@ -222,7 +231,7 @@ const cache = new CacheStack([
 | 压缩 | -- | -- | Yes | -- | **Yes** |
 | 管理 CLI | -- | -- | -- | -- | **Yes** |
 | TypeScript 优先 | 部分 | Yes | Yes | Yes | **Yes** |
-| Wrap / 装饰器 API | Yes | -- | -- | 部分 | **Yes** |
+| Wrap / 装饰器 API | Yes | -- | Yes | 部分 | **Yes** |
 | 命名空间 | -- | Yes | Yes | Yes | **Yes** |
 | 事件钩子 | Yes | Yes | Yes | Yes | **Yes** |
 | 自定义层 | 部分 | -- | -- | Yes | **Yes** |
@@ -304,13 +313,13 @@ const cache = new CacheStack([
 
 | 框架 | 集成方式 |
 |---|---|
-| **Express** | `createExpressCacheMiddleware(cache, opts)` — 自动缓存响应，加 `x-cache: HIT/MISS` 头 |
-| **Fastify** | `createFastifyLayercachePlugin(cache, opts)` — 注册 `fastify.cache`，可选统计路由 |
-| **Hono** | `createHonoCacheMiddleware(cache, opts)` — 边缘环境也能跑的中间件 |
-| **tRPC** | `createTrpcCacheMiddleware(cache, prefix, opts)` — 过程中间件 |
-| **GraphQL** | `cacheGraphqlResolver(cache, prefix, resolver, opts)` — 字段解析器包装 |
+| **Express** | `createExpressCacheMiddleware(cache, opts)`：自动缓存响应，加 `x-cache: HIT/MISS` 头 |
+| **Fastify** | `createFastifyLayercachePlugin(cache, opts)`：注册 `fastify.cache`，可选统计路由 |
+| **Hono** | `createHonoCacheMiddleware(cache, opts)`：边缘环境也能跑的中间件 |
+| **tRPC** | `createTrpcCacheMiddleware(cache, prefix, opts)`：过程中间件 |
+| **GraphQL** | `cacheGraphqlResolver(cache, prefix, resolver, opts)`：字段解析器包装 |
 | **Next.js** | App Router、API 路由原生支持 |
-| **OpenTelemetry** | `createOpenTelemetryPlugin(cache, tracer)` — 不用 monkey-patch，事件驱动追踪 |
+| **OpenTelemetry** | `createOpenTelemetryPlugin(cache, tracer)`：不用 monkey-patch，事件驱动追踪 |
 
 <details>
 <summary><b>Express 示例</b></summary>
@@ -362,10 +371,10 @@ export async function GET(_req: Request, { params }: { params: { id: string } })
                └────────────┘
 ```
 
-- **Redis 单飞** — 分布式锁保证跨实例不重复 fetch
-- **Redis 失效总线** — Pub/Sub 实时同步 L1 失效
-- **Redis 标签索引** — 共享标签追踪，支持分片
-- **快照持久化** — 实例间导入导出缓存状态
+- **Redis 单飞**：分布式锁保证跨实例不重复 fetch
+- **Redis 失效总线**：Pub/Sub 实时同步 L1 失效
+- **Redis 标签索引**：共享标签追踪，支持分片
+- **快照持久化**：实例间导入导出缓存状态
 
 <details>
 <summary><b>完整分布式配置</b></summary>
@@ -420,16 +429,16 @@ const cache = new CacheStack(
 
 [`examples/`](../../examples) 目录里有拿来就能跑的项目：
 
-- [`express-api/`](../../examples/express-api/) — Express REST API + 分层缓存
-- [`nextjs-api-routes/`](../../examples/nextjs-api-routes/) — Next.js App Router + layercache
+- [`express-api/`](../../examples/express-api/)：Express REST API + 分层缓存
+- [`nextjs-api-routes/`](../../examples/nextjs-api-routes/)：Next.js App Router + layercache
 
 ---
 
 ## 环境要求
 
 - **Node.js** >= 20
-- **TypeScript** >= 5.0（可选 — 类型齐全，自带 `.d.ts`）
-- **ioredis** >= 5（可选 — 不用 Redis 就不需要）
+- **TypeScript** >= 5.0（可选，类型齐全，自带 `.d.ts`）
+- **ioredis** >= 5（可选，不用 Redis 就不需要）
 
 <sub>运行时只依赖 `async-mutex` 和 `@msgpack/msgpack`</sub>
 
@@ -452,7 +461,7 @@ npm run lint && npm test && npm run build:all
 
 ## 许可证
 
-[Apache 2.0](../../LICENSE) — 个人商业随便用。
+[Apache 2.0](../../LICENSE)。个人和商业项目均可使用。
 
 ---
 

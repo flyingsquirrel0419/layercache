@@ -1,46 +1,46 @@
-# API Reference
+# API reference
 
-Complete API documentation for layercache.
+Every layercache method, option, and event.
 
 > [Back to README](../README.md)
 
 ---
 
-## Table of Contents
+## Table of contents
 
 - [CacheStack](#cachestack)
   - [Constructor](#constructor)
-  - [Read Operations](#read-operations)
-  - [Write Operations](#write-operations)
+  - [Read operations](#read-operations)
+  - [Write operations](#write-operations)
   - [Invalidation](#invalidation)
-  - [Wrapping & Namespaces](#wrapping--namespaces)
-  - [Warming & Persistence](#warming--persistence)
+  - [Wrapping & namespaces](#wrapping--namespaces)
+  - [Warming & persistence](#warming--persistence)
   - [Observability](#observability)
-  - [Generation Management](#generation-management)
+  - [Generation management](#generation-management)
   - [Lifecycle](#lifecycle)
-- [Cache Layers](#cache-layers)
+- [Cache layers](#cache-layers)
   - [MemoryLayer](#memorylayer)
   - [RedisLayer](#redislayer)
   - [DiskLayer](#disklayer)
   - [MemcachedLayer](#memcachedlayer)
-  - [Custom Layers](#custom-layers)
-- [Options Reference](#options-reference)
+  - [Custom layers](#custom-layers)
+- [Options reference](#options-reference)
   - [CacheStackOptions](#cachestackoptions)
-  - [Per-Operation Options](#per-operation-options)
-- [Invalidation Strategies](#invalidation-strategies)
-- [Freshness Strategies](#freshness-strategies)
+  - [Per-operation options](#per-operation-options)
+- [Invalidation strategies](#invalidation-strategies)
+- [Freshness strategies](#freshness-strategies)
 - [Resilience](#resilience)
-- [Compression & Serialization](#compression--serialization)
-- [Distributed Features](#distributed-features)
-- [Event Hooks](#event-hooks)
-- [Framework Integrations](#framework-integrations)
+- [Compression & serialization](#compression--serialization)
+- [Distributed features](#distributed-features)
+- [Event hooks](#event-hooks)
+- [Framework integrations](#framework-integrations)
 - [Admin CLI](#admin-cli)
 
 ---
 
 ## CacheStack
 
-The main class that orchestrates reads, writes, and invalidation across multiple cache layers.
+The main class. It reads from, writes to, and invalidates every layer in the stack.
 
 ### Constructor
 
@@ -50,17 +50,17 @@ import { CacheStack, MemoryLayer, RedisLayer } from 'layercache'
 const cache = new CacheStack(layers, options?)
 ```
 
-**Parameters:**
-- `layers` - `CacheLayer[]` - Array of cache layers, ordered from fastest (L1) to slowest (Ln)
-- `options` - `CacheStackOptions` - Optional configuration (see [CacheStackOptions](#cachestackoptions))
+Parameters:
+- `layers` - `CacheLayer[]`: Array of cache layers, ordered from fastest (L1) to slowest (Ln)
+- `options` - `CacheStackOptions`: Optional configuration (see [CacheStackOptions](#cachestackoptions))
 
 ---
 
-### Read Operations
+### Read operations
 
 #### `cache.get<T>(key, fetcher?, options?): Promise<T | undefined>`
 
-Reads through all layers in order. On a partial hit (found in L2 but not L1), backfills the upper layers automatically. On a full miss, runs the fetcher if provided.
+Reads each layer in order. If a lower layer has the value, `get()` copies it to the layers above. If no layer has it, `get()` runs the fetcher if you passed one.
 
 ```ts
 // Without fetcher - returns undefined on miss
@@ -94,14 +94,14 @@ await cache.get('user:42', async ({ signal }) => {
 ```
 
 For a locally deduplicated fetch, `stampedeEntryTimeoutMs` bounds each
-caller's wait. After the first timeout, new callers no longer join that
+caller’s wait. After the first timeout, new callers no longer join that
 fetch and can try again. Existing callers keep their own deadlines, and the
 guard only aborts the old fetch once no callers are still waiting.
 
 A refresh started in the background uses `backgroundRefreshTimeoutMs`.
 If it times out while a foreground request still needs the same fetch, only
 the background refresh stops waiting. If no other caller is waiting, the
-refresh may abort the fetch, and new callers won't join the aborted work.
+refresh may abort the fetch, and new callers won’t join the aborted work.
 `RedisSingleFlightCoordinator` also cancels when it can no longer guarantee
 its lock is valid. Custom coordinators can pass a lease-loss signal to their
 worker to opt into this behavior.
@@ -111,7 +111,7 @@ finish, but its result is not cached after cancellation.
 
 #### `cache.getOrThrow<T>(key, fetcher?, options?): Promise<T>`
 
-Like `get()`, but throws `CacheMissError` instead of returning `undefined`. A stored `null` is a cache hit and is returned normally.
+Like `get()`, but throws `CacheMissError` instead of returning `undefined`. A stored `null` is a hit, so it returns `null`.
 
 ```ts
 import { CacheMissError } from 'layercache'
@@ -127,7 +127,7 @@ try {
 
 #### `cache.mget<T>(entries): Promise<Array<T | undefined>>`
 
-Concurrent multi-key fetch. Uses layer-level `getMany()` fast paths when all entries are simple reads.
+Reads several keys at once. When no entry needs a fetcher or options, it uses each layer’s `getMany()`.
 
 ```ts
 const [user1, user2] = await cache.mget([
@@ -138,15 +138,15 @@ const [user1, user2] = await cache.mget([
 
 #### `cache.has(key): Promise<boolean>`
 
-Check if a key exists in any layer.
+Returns whether any layer has the key.
 
 #### `cache.ttl(key): Promise<number | null>`
 
-Get the remaining TTL in milliseconds for a key in the first layer that has it. Returns `null` if the key doesn't exist.
+Returns the remaining TTL in milliseconds from the first layer that has the key. Returns `null` if the key doesn’t exist.
 
 #### `cache.inspect(key): Promise<CacheInspectResult | null>`
 
-Returns detailed metadata about a cache key for debugging.
+Returns metadata about a key, for debugging.
 
 ```ts
 const info = await cache.inspect('user:123')
@@ -194,7 +194,7 @@ await cache.get('user:deleted', async () => null)
 
 ---
 
-### Write Operations
+### Write operations
 
 #### `cache.set<T>(key, value, options?): Promise<void>`
 
@@ -228,15 +228,15 @@ Only writes acknowledged by Redis and still current emit a `set` event, incremen
 
 #### `cache.delete(key, options?): Promise<void>`
 
-Delete one exact key from all layers. Pass `{ resetFailureBackoff: true }` to clear its shared cooldown and invalidate older fetch attempts.
+Deletes one exact key from all layers. Pass `{ resetFailureBackoff: true }` to clear its shared cooldown and invalidate older fetch attempts.
 
 #### `cache.mdelete(keys): Promise<void>`
 
-Bulk delete exact keys.
+Deletes several exact keys.
 
 #### `cache.clear(): Promise<void>`
 
-Delete all keys from all layers.
+Deletes all keys from all layers.
 
 ---
 
@@ -280,7 +280,7 @@ await cache.invalidateByTags(['users', 'posts'], 'any')    // keys tagged with e
 
 #### `cache.invalidateByPattern(pattern): Promise<void>`
 
-Glob-style deletion. Patterns must be non-empty, at most 1024 characters, and free of control characters.
+Deletes keys that match a glob. Patterns must be non-empty, at most 1024 characters, and free of control characters.
 
 ```ts
 await cache.invalidateByPattern('user:*')
@@ -288,7 +288,7 @@ await cache.invalidateByPattern('user:*')
 
 #### `cache.invalidateByPrefix(prefix): Promise<void>`
 
-Hierarchical prefix-based invalidation. Prefer this over glob when keys are hierarchical.
+Deletes every key that starts with the prefix. For hierarchical keys, use this instead of a glob.
 
 ```ts
 await cache.invalidateByPrefix('user:123:') // deletes user:123:profile, user:123:posts, ...
@@ -316,14 +316,14 @@ await cache.expireByKey<{ items: { id: string }[] }>('list:home', {
 ```
 
 Keep `when` side-effect-free: it can be called once per supported layer, and
-won't be called for negative-cache markers. A soft expiry doesn't extend the
+won’t be called for negative-cache markers. A soft expiry doesn’t extend the
 existing stale or storage deadlines. The operation is atomic per layer, not
 across the stack. Memory and Redis (6+) support this operation; other layers are
 skipped unless they implement `mutateEntryIfUnchanged`. Redis matches the exact
 stored bytes, so a replacement with identical bytes is treated as equal.
 
-This overload doesn't publish unconditional invalidation messages: another
-process's local copies may differ and cannot safely be expired by key alone.
+This overload doesn’t publish unconditional invalidation messages: another
+process’s local copies may differ and cannot safely be expired by key alone.
 Use the existing unconditional APIs when every copy must be invalidated.
 
 #### `cache.expireByKeys(keys): Promise<void>`
@@ -359,7 +359,7 @@ await cache.expireByTags(['users', 'posts'], 'any')
 
 #### `cache.expireByPattern(pattern): Promise<void>`
 
-Glob-style expiration. Matching envelope-backed entries keep their stale windows; plain layer values that do not carry layercache freshness metadata are left unchanged.
+Expires keys that match a glob. Entries that layercache wrote keep their stale windows. Raw values without layercache metadata do not change.
 
 ```ts
 await cache.expireByPattern('user:*')
@@ -367,7 +367,7 @@ await cache.expireByPattern('user:*')
 
 #### `cache.expireByPrefix(prefix): Promise<void>`
 
-Hierarchical prefix-based expiration. Prefer this over glob when keys are hierarchical.
+Expires every key that starts with the prefix. For hierarchical keys, use this instead of a glob.
 
 ```ts
 await cache.expireByPrefix('user:123:')
@@ -375,13 +375,13 @@ await cache.expireByPrefix('user:123:')
 
 ---
 
-### Wrapping & Namespaces
+### Wrapping & namespaces
 
 #### `cache.wrap(prefix, fetcher, options?)`
 
-Wraps an async function so every call is transparently cached. The key is derived from function arguments unless you supply a `keyResolver`.
+Returns a cached version of an async function. The key comes from the function arguments unless you pass a `keyResolver`.
 
-Structured arguments use the versioned `j2:` key schema. Plain objects cannot use reserved native `$type` tags (`Date`, `URL`, `RegExp`, `Map`, or `Set`); provide a `keyResolver` if your domain objects intentionally contain one of those tags.
+Structured arguments use the versioned `j2:` key schema. Plain objects cannot use reserved native `$type` tags (`Date`, `URL`, `RegExp`, `Map`, or `Set`); provide a `keyResolver` if your objects use one of those tags.
 
 ```ts
 const getUser = cache.wrap('user', (id: number) => db.findUser(id))
@@ -397,7 +397,7 @@ const getUser = cache.wrap(
 
 #### `cache.namespace(prefix): CacheNamespace`
 
-Returns a scoped view with the same full API. `clear()` only touches `prefix:*` keys.
+Returns a view of the cache with the same methods. Its `clear()` deletes only `prefix:*` keys.
 
 ```ts
 const users = cache.namespace('users')
@@ -416,11 +416,11 @@ Namespace prefixes must be non-empty, at most 256 characters, and free of contro
 
 ---
 
-### Warming & Persistence
+### Warming & persistence
 
 #### `cache.warm(entries, options?)`
 
-Pre-populate layers at startup. Higher `priority` values run first.
+Fills the layers at startup. Higher `priority` values run first.
 
 ```ts
 await cache.warm(
@@ -435,7 +435,7 @@ await cache.warm(
 
 #### `cache.exportState() / cache.importState(snapshot)`
 
-In-memory snapshot transfer.
+Copies the cache state through memory.
 
 ```ts
 const snapshot = await cache.exportState()
@@ -444,14 +444,14 @@ await anotherCache.importState(snapshot)
 
 #### `cache.persistToFile(path) / cache.restoreFromFile(path)`
 
-Disk-based snapshot persistence. Restricted to `process.cwd()` by default (configurable via `snapshotBaseDir`).
+Saves the cache state to a file and restores it. The path must be inside `process.cwd()` unless you change `snapshotBaseDir`.
 
 ```ts
 await cache.persistToFile('./cache-snapshot.json')
 await cache.restoreFromFile('./cache-snapshot.json')
 ```
 
-Keep `snapshotBaseDir` process-owned and avoid group/world-writable parent directories. Snapshot writes validate paths and reject symlinked target parents before commit, but shared writable directories are still a poor snapshot boundary.
+Make the process own `snapshotBaseDir`, and avoid parent directories that a group or everyone can write to. Snapshot writes validate the path and reject symlinked target parents, but that does not make a shared writable directory safe.
 
 ---
 
@@ -475,8 +475,8 @@ const { metrics, layers, backgroundRefreshes } = cache.getStats()
 #### `cache.captureMetrics(operation)`
 
 Runs an async operation and returns only the metrics emitted while that
-operation was active. Namespaces use this internally so overlapping namespace
-operations do not serialize on a global metrics lock.
+operation was active. Namespaces use it internally, so overlapping
+namespace operations do not wait for a global metrics lock.
 
 ```ts
 const { result, metrics } = await cache.captureMetrics(async () => {
@@ -484,8 +484,8 @@ const { result, metrics } = await cache.captureMetrics(async () => {
 })
 ```
 
-If the operation rejects, the thrown error is annotated with a `metrics`
-property containing the captured `CacheMetricsSnapshot`.
+If the operation rejects, the error gets a `metrics` property with the
+captured `CacheMetricsSnapshot`.
 
 ```ts
 try {
@@ -498,7 +498,7 @@ try {
 
 #### `cache.getHitRate()`
 
-Computed hit rate overall and per-layer.
+Returns the hit rate overall and for each layer.
 
 #### `cache.healthCheck(): Promise<CacheHealthCheckResult[]>`
 
@@ -513,9 +513,9 @@ Resets all counters to zero.
 
 ---
 
-### Generation Management
+### Generation management
 
-Add a generation prefix to every key and rotate it for bulk invalidation without scanning.
+Adds a generation number to every key. Change the number to invalidate everything without a scan.
 
 ```ts
 const cache = new CacheStack([...], { generation: 1 })
@@ -530,9 +530,9 @@ const cache = new CacheStack([...], {
 })
 ```
 
-Cleanup retains a de-duplication set while scanning layers, so `maxMatches` defaults to 10,000 unique keys per run. Exceeding the limit stops the cleanup and emits the existing `generation-cleanup-error` warning. Set `maxMatches: false` only when the deployment bounds the keyspace elsewhere.
+Cleanup keeps the keys it has found in memory while it scans the layers, so `maxMatches` defaults to 10,000 unique keys per run. Past the limit, the cleanup stops and emits a `generation-cleanup-error` warning. Set `maxMatches: false` only when something else limits the number of keys.
 
-Persist the active generation outside the process when you deploy multiple
+Store the active generation outside the process if you run several
 instances or restart workers:
 
 ```ts
@@ -550,11 +550,11 @@ cache.bumpGeneration(nextGeneration)
 
 #### `cache.bumpGeneration()`
 
-Rotate cache namespace by incrementing generation.
+Increments the generation.
 
 #### `cache.getGeneration()`
 
-Get current generation number.
+Returns the current generation number.
 
 ---
 
@@ -562,11 +562,11 @@ Get current generation number.
 
 #### `cache.disconnect(): Promise<void>`
 
-Graceful shutdown (unsubscribes from invalidation bus, etc.).
+Shuts the cache down and unsubscribes from the invalidation bus.
 
 ---
 
-## Cache Layers
+## Cache layers
 
 All layers implement the `CacheLayer` interface:
 
@@ -596,7 +596,7 @@ interface CacheLayer {
 
 ### MemoryLayer
 
-In-process LRU/LFU/FIFO eviction with configurable max size.
+Stores values in the process. Evicts by LRU, LFU, or FIFO at a maximum size you set.
 
 ```ts
 new MemoryLayer({
@@ -608,7 +608,7 @@ new MemoryLayer({
 
 ### RedisLayer
 
-Distributed caching via ioredis with compression, serializers, and optional prefix.
+Stores values in Redis through ioredis. Compression, serializers, and a key prefix are optional.
 
 ```ts
 new RedisLayer({
@@ -624,14 +624,14 @@ new RedisLayer({
 })
 ```
 
-`commandTimeoutMs` applies a per-command timeout to Redis round-trips. When a Redis command exceeds this threshold, the layer surfaces an error so `CacheStack` can trigger graceful degradation instead of waiting on a slow dependency indefinitely.
+`commandTimeoutMs` limits how long each Redis command can take. A slower command fails with an error, so `CacheStack` can degrade the layer instead of waiting for it.
 
 #### Redis Cluster
 
 Use one `RedisLayer` backed by an [ioredis Cluster client](https://github.com/redis/ioredis#cluster).
 Redis assigns each key to a hash slot and stores it on the owning primary (and
-that primary's configured replicas). Adding several Redis layers to a stack is
-not sharding: the stack can write a copy to each layer.
+that primary’s configured replicas). Adding several Redis layers to a stack is
+not sharding, because the stack can write a copy to each layer.
 
 ```ts
 import { Cluster } from 'ioredis'
@@ -654,19 +654,19 @@ await cache.disconnect()
 await cluster.quit()
 ```
 
-- **Key placement:** Use the layer's literal `prefix`, not ioredis `keyPrefix`.
+- **Key placement.** Use the layer’s literal `prefix`, not ioredis `keyPrefix`.
   Avoid putting a fixed hash tag such as `{myapp}` in the prefix: it sends all
   entries to one slot. Redis distributes slots, not bytes, and does not route
   around a primary simply because it is low on memory. Use the default primary
   reads for read-after-write behavior; replica reads may lag.
-- **Bulk and maintenance:** Single-key commands let ioredis route cross-slot
+- **Bulk and maintenance.** Single-key commands let ioredis route cross-slot
   reads, writes, and deletes in bounded batches. A batch is not atomic and
   may partially succeed on error. Listing, prefix/pattern invalidation, clear,
   and size inspect the known primaries, not replicas. SCAN is not a snapshot:
   maintenance may miss or revisit keys that move during a reshard or failover.
   Repeat maintenance after topology changes if exact coverage matters.
   Keep a dedicated layer prefix; unprefixed clear and discovery remain opt-in.
-- **Related features:** `RedisSingleFlightCoordinator` and
+- **Related features.** `RedisSingleFlightCoordinator` and
   `RedisGenerationStore` use single-key commands and accept this client. Keep
   lock and generation keys outside the data prefix so clear cannot remove
   metadata. `RedisInvalidationBus` supports regular Cluster pub/sub, not
@@ -678,7 +678,7 @@ await cluster.quit()
   Redis client for `RedisTagIndex` when sharing tags. Its multi-key operations
   are not safe on the Cluster client, and adding a hash tag does not make its
   enumeration cluster-wide.
-- **Failures:** ioredis handles topology refresh, MOVED/ASK, and failover for
+- **Failures.** ioredis handles topology refresh, MOVED/ASK, and failover for
   key-routed requests. Configure its retry/connect behavior for your deployment.
   If a command ultimately rejects or hits `commandTimeoutMs`, normal
   `CacheStack` error/degradation settings apply; the timeout does not cancel a
@@ -688,7 +688,7 @@ await cluster.quit()
 
 ### DiskLayer
 
-Persistent file-based caching with atomic writes and optional at-rest protection.
+Stores each entry as a file, with atomic writes. It can encrypt or sign the files.
 
 ```ts
 import { resolve } from 'node:path'
@@ -705,7 +705,7 @@ new DiskLayer({
 slow disk cannot accumulate unbounded writes. Defaults to 10,000. Set it to
 `false` to disable the guard for trusted low-volume environments.
 
-#### At-Rest Protection
+#### At-rest protection
 
 DiskLayer supports AES-256-GCM encryption or HMAC-SHA256 signing to protect cached data on disk:
 
@@ -718,9 +718,9 @@ new DiskLayer({
 })
 ```
 
-Encryption also provides authenticated integrity — a separate `signingKey` is unnecessary when `encryptionKey` is provided.
+Encryption also detects changed files, so you do not need a `signingKey` when you set `encryptionKey`.
 
-When `encryptionKey` or `signingKey` is configured, plaintext legacy entries are rejected by default. Use `allowLegacyPlaintext: true` only during a controlled migration window:
+With `encryptionKey` or `signingKey` set, DiskLayer rejects older plaintext entries. Use `allowLegacyPlaintext: true` only while you migrate them:
 
 ```ts
 new DiskLayer({
@@ -732,7 +732,7 @@ new DiskLayer({
 
 ### MemcachedLayer
 
-Memcached support with pluggable serializers and bulk operations.
+Stores values in Memcached, with a serializer you choose and bulk operations.
 
 ```ts
 new MemcachedLayer({
@@ -742,9 +742,9 @@ new MemcachedLayer({
 })
 ```
 
-### Custom Layers
+### Custom layers
 
-Implement `CacheLayer` to plug in any backend:
+Implement `CacheLayer` to use another backend:
 
 ```ts
 class MyCustomLayer implements CacheLayer {
@@ -761,13 +761,13 @@ class MyCustomLayer implements CacheLayer {
 
 ---
 
-## Options Reference
+## Options reference
 
 ### CacheStackOptions
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `logger` | `Logger \| boolean` | `false` | Pluggable logger interface or boolean |
+| `logger` | `Logger \| boolean` | `false` | Logger instance, or `true` for the default logger |
 | `metrics` | `boolean` | `true` | Enable/disable metrics collection |
 | `stampedePrevention` | `boolean` | `true` | In-process request deduplication |
 | `stampedeMaxInFlight` | `number` | - | Max concurrent in-flight deduplicated requests |
@@ -807,7 +807,7 @@ class MyCustomLayer implements CacheLayer {
 | `invalidationMaxKeys` | `number \| false` | - | Safety limit for invalidation scans; retained contended keys count |
 | `maxProfileEntries` | `number` | `100000` | Max size before pruning internal maps |
 
-All single-key and bulk writes use the same per-key ordering boundary so stale cleanup cannot overtake newer data. When a `writeCoordination` limit is reached, the write rejects with `CacheWriteSaturationError`; treat it as backpressure or increase a limit only after sizing the expected burst.
+Single-key and bulk writes are ordered per key, so cleanup of a stale write cannot delete newer data. When a write reaches a `writeCoordination` limit, it rejects with `CacheWriteSaturationError`. Slow down new writes, or raise the limit once you know how large your bursts are.
 
 ### CircuitBreakerOptions
 
@@ -845,7 +845,7 @@ await cache.get('user:1', fetchFromApi, {
 | `bucketKey` | `string` | - | Explicit bucket id for related work |
 | `queueOverflow` | `'reject' \| 'bypass'` | `'reject'` | Reject saturated queues or deliberately bypass the limiter |
 
-### Per-Operation Options
+### Per-operation options
 
 | Option | Type | Description |
 |---|---|---|
@@ -871,44 +871,44 @@ await cache.get('user:1', fetchFromApi, {
 ---
 
 
-## Invalidation Strategies
+## Invalidation strategies
 
-### Tag Invalidation
+### Tag invalidation
 
 ```ts
 await cache.set('user:123', user, { tags: ['user', 'user:123'] })
 await cache.invalidateByTag('user:123')
 ```
 
-### Exact-Key Invalidation
+### Exact-key invalidation
 
 ```ts
 await cache.invalidateByKey('user:123') // alias for delete()
 await cache.invalidateByKeys(['user:123', 'user:456']) // alias for mdelete()
 ```
 
-### Batch Tag Invalidation
+### Batch tag invalidation
 
 ```ts
 await cache.invalidateByTags(['tenant:a', 'users'], 'all')
 await cache.invalidateByTags(['users', 'posts'], 'any')
 ```
 
-### Wildcard Invalidation
+### Wildcard invalidation
 
 ```ts
 await cache.invalidateByPattern('user:*')
 ```
 
-### Prefix Invalidation
+### Prefix invalidation
 
 ```ts
 await cache.invalidateByPrefix('user:123:')
 ```
 
-### Expiration Without Deletion
+### Expiration without deletion
 
-Use the `expireBy*` counterparts when stale serving is preferable to removing values immediately.
+Use the `expireBy*` methods to keep serving old values as stale instead of removing them.
 
 ```ts
 await cache.expireByTag('user:123')
@@ -919,7 +919,7 @@ await cache.expireByPattern('user:*')
 await cache.expireByPrefix('user:123:')
 ```
 
-### Generation-Based Invalidation
+### Generation-based invalidation
 
 ```ts
 cache.bumpGeneration() // instant bulk invalidation without scanning
@@ -927,9 +927,9 @@ cache.bumpGeneration() // instant bulk invalidation without scanning
 
 ---
 
-## Freshness Strategies
+## Freshness strategies
 
-### Stale-While-Revalidate
+### Stale-while-revalidate
 
 ```ts
 await cache.set('config', config, {
@@ -939,9 +939,9 @@ await cache.set('config', config, {
 })
 ```
 
-### Evict on Selected Fetcher Errors
+### Evict on selected fetcher errors
 
-Use `evictOnError` for definitive origin failures such as deletion. Returning
+Use `evictOnError` when an origin error means the data is gone, such as after a deletion. Returning
 `true` rejects with the original fetcher error rather than serving stale, and
 attempts to invalidate the unchanged entry in supported layers and subscribed
 instances. Returning
@@ -965,8 +965,8 @@ identity must match exactly, so eviction may be skipped until those entries
 are rewritten. Redis verifies and deletes the sampled bytes atomically;
 explicitly local layers use the local write queue. An unavailable layer or a
 shared backend without conditional deletion, such as Memcached, prevents full invalidation;
-the caller still gets the original error. There is no transaction spanning
-multiple cache backends.
+the caller still gets the original error. No transaction covers
+several cache backends.
 
 ### Sliding TTL
 
@@ -986,7 +986,7 @@ Adaptive TTL counters are process-local. In multi-instance deployments, each
 Node.js process ramps TTLs from its own observed hits, so use explicit TTLs or a
 shared Redis counter when every instance must make the same TTL decision.
 
-### Refresh-Ahead
+### Refresh-ahead
 
 ```ts
 await cache.get('leaderboard', fetchLeaderboard, {
@@ -995,7 +995,7 @@ await cache.get('leaderboard', fetchLeaderboard, {
 })
 ```
 
-### TTL Policies
+### TTL policies
 
 ```ts
 await cache.set('daily-report', report, { ttlPolicy: 'until-midnight' })
@@ -1006,7 +1006,7 @@ await cache.set('custom', value, {
 })
 ```
 
-### Context-Aware Entry Options
+### Context-aware entry options
 
 ```ts
 await cache.get('oauth:token', fetchToken, {
@@ -1026,7 +1026,7 @@ entry settings on the same call. Use it for value-dependent `ttl`,
 `negativeTtl`, `staleWhileRevalidate`, `staleIfError`, `ttlJitter`,
 `adaptiveTtl`, or `tags`.
 
-### Per-Layer TTL Overrides
+### Per-layer TTL overrides
 
 ```ts
 await cache.set('session:abc', data, {
@@ -1034,7 +1034,7 @@ await cache.set('session:abc', data, {
 })
 ```
 
-### Conditional Caching
+### Conditional caching
 
 ```ts
 const data = await cache.get('api:response', fetchFromApi, {
@@ -1046,7 +1046,7 @@ const data = await cache.get('api:response', fetchFromApi, {
 
 ## Resilience
 
-### Graceful Degradation
+### Graceful degradation
 
 ```ts
 new CacheStack([...], {
@@ -1054,13 +1054,13 @@ new CacheStack([...], {
 })
 ```
 
-With distributed single-flight, graceful degradation preserves the legacy unlocked
-retry when the origin rejects. Set `gracefulDegradation: { retryOriginOnSingleFlightError: false }`
+With distributed single-flight, graceful degradation retries without the lock
+when the origin rejects. Set `gracefulDegradation: { retryOriginOnSingleFlightError: false }`
 to skip that retry when the coordinator propagates the original origin rejection.
 This does not disable fallback when Redis fails to acquire a lock, or change existing
 failure backoff and stale-value handling.
 
-### Circuit Breaker
+### Circuit breaker
 
 ```ts
 new CacheStack([...], {
@@ -1124,10 +1124,11 @@ single-flight coordinator as well if concurrent first attempts must be
 deduplicated. Overlapping fetch attempts cannot put a key back into cooldown
 after a completed write or explicit reset; the Redis store invalidates the
 prior generation atomically. Custom stores must implement the same atomic
-semantics. In-flight generation tokens expire after five minutes by default. For fetchers that legitimately take longer, tune the store's
-`attemptTtlMs` or leave the default to skip recording very late failures.
+semantics. The token for a running attempt expires after five minutes by default. If your
+fetchers take longer, raise the store’s `attemptTtlMs`. With the default, the
+store does not record failures that arrive later than that.
 
-### Write Policies
+### Write policies
 
 ```ts
 // Strict (default): fail if any layer fails
@@ -1137,7 +1138,7 @@ new CacheStack([...], { writePolicy: 'strict' })
 new CacheStack([...], { writePolicy: 'best-effort' })
 ```
 
-### Scoped Fetcher Rate Limiting
+### Scoped fetcher rate limiting
 
 ```ts
 await cache.get('user:123', fetchUser, {
@@ -1147,7 +1148,7 @@ await cache.get('user:123', fetchUser, {
 
 ---
 
-## Compression & Serialization
+## Compression & serialization
 
 ### Compression
 
@@ -1160,9 +1161,9 @@ new RedisLayer({
 })
 ```
 
-For large payloads such as HTML fragments, denormalized API responses, or MB-scale documents, prefer `compression: 'brotli'` with a threshold around `1_024 * 1_024` so small values avoid compression overhead while large values pay less network cost.
+For large values such as HTML fragments, API responses, or documents of several MB, use `compression: 'brotli'` with a threshold around `1_024 * 1_024`. Small values then skip compression, and large values use less bandwidth.
 
-### MessagePack Serializer
+### MessagePack serializer
 
 ```ts
 import { MsgpackSerializer } from 'layercache'
@@ -1176,9 +1177,9 @@ new RedisLayer({
 
 ---
 
-## Distributed Features
+## Distributed features
 
-### Distributed Single-Flight
+### Distributed single-flight
 
 ```ts
 import { RedisSingleFlightCoordinator } from 'layercache'
@@ -1194,7 +1195,7 @@ new CacheStack([...], {
 ```
 
 The lock winner checks for a fresh value again before calling the origin, both
-on the initial acquire and after the waiter's retry. Normal waiters only poll.
+on the initial acquire and after the waiter’s retry. Normal waiters only poll.
 The extra read pass avoids a duplicate fetch if the previous owner just
 populated the key. Configure renewal below the initial lease; the default
 renews halfway through a normal lease (minimum interval: 100 ms).
@@ -1202,13 +1203,13 @@ A fetch that loses its lease while waiting to write skips the cache write.
 Lease-protected fetch results write through to remote layers instead of going
 into the write-behind queue. A backend write already in flight cannot be recalled.
 
-If the origin fetch rejects and releasing the Redis lock also fails, the
-origin error takes precedence. LayerCache reports the release failure as a
+If the origin fetch rejects and releasing the Redis lock also fails, you get
+the origin error. Layercache reports the release failure as a
 separate `single-flight` error with `phase: 'release'`. Graceful degradation
 does not retry the failed origin call outside the lock. A release failure
-after a successful worker is still treated as a coordinator error.
+after a successful fetch still counts as a coordinator error.
 
-### Cross-Server L1 Invalidation
+### Cross-server L1 invalidation
 
 ```ts
 import { RedisInvalidationBus } from 'layercache'
@@ -1230,7 +1231,7 @@ new CacheStack([...], {
 })
 ```
 
-### Distributed Tag Index
+### Distributed tag index
 
 ```ts
 import { RedisTagIndex } from 'layercache'
@@ -1252,7 +1253,7 @@ non-atomic update that preserves unchanged forward memberships. Full removal
 and retagging use `DEL` on the reverse key; retagging rebuilds it with
 `SADD`, so neither needs `SREM` on reverse keys. When a scripted retag
 detects an intervening index update, its retry keeps the current and requested
-tags rather than dropping the concurrent writer's tags. This may retain an
+tags rather than dropping the concurrent writer’s tags. This may retain an
 extra tag until the next uncontended retag. For a cache delete without
 authoritative pruning, a detected conflict leaves the newer index intact
 instead of retrying removal. Without scripting, concurrent updates are still
@@ -1272,11 +1273,18 @@ serialization policy if invalidation must exclude overlapping writers.
 
 Fallback serializer migration compares the stored bytes before rewriting and preserves the existing Redis TTL. If the bytes have changed, the key is gone, or scripting is not permitted, the original read result is still returned without rewriting the stored value.
 
-#### Prune Expired Redis Tag Members
+#### Prune expired Redis tag members
 
-Opt in only when a **single RedisLayer is the authoritative value store** and the index uses the **same ioredis client instance** as the layer (standalone Redis or Sentinel primary). Specify an explicit, nonempty index prefix and the exact nonempty prefix configured on the RedisLayer. Use disjoint prefixes. Use the default `write-through` strategy. CacheStack rejects `write-behind`, multiple layers, or a mismatched client or value prefix. A stack with pruning enabled stays in write-through mode even if the caller later changes the supplied options object.
+Pruning is opt-in. Enable it only when all of these are true:
 
-With write-behind, a lookup or sweep could remove a fresh tag while its value is still queued. If you need deferred writes, leave `authoritativeValuePrefix` unset; ordinary tag invalidation remains available without pruning.
+- A single RedisLayer is the authoritative value store.
+- The index uses the same ioredis client instance as that layer, on standalone Redis or a Sentinel primary.
+- You set a nonempty index prefix, and pass the exact nonempty prefix of the RedisLayer. The two prefixes must not overlap.
+- The stack uses the default `write-through` strategy.
+
+CacheStack rejects `write-behind`, multiple layers, and a client or value prefix that does not match. A stack with pruning enabled stays in write-through mode even if you change the options object later.
+
+With write-behind, a lookup or sweep could remove a fresh tag while its value is still queued. If you need write-behind, leave `authoritativeValuePrefix` unset. Tag invalidation still works without pruning.
 
 To commit a cache value and its tag memberships together, add `atomicValueWrites: true` to
 `RedisTagIndex` alongside `authoritativeValuePrefix`. This is opt-in, requires Redis 7 or later,
@@ -1310,15 +1318,17 @@ const tagIndex = new RedisTagIndex({
 const cache = new CacheStack([values], { tagIndex })
 ```
 
-Tag, prefix and pattern lookups exclude members successfully pruned before counting matches. The initial existence probes are pipelined by scan page; each missing result then needs a separate index check. Redis rechecks payload existence atomically with index removal on lookups, sweeps, confirmed cache misses, and after cache deletes. If a replacement payload is already present, its index entries are retained. Entries with a retained payload, including stale values and keys with no TTL, stay indexed.
+Tag, prefix, and pattern lookups prune members before they count matches. They check whether the values exist in one pipeline per scan page. Each missing value then needs a separate index check. Redis rechecks payload existence atomically with index removal on lookups, sweeps, confirmed cache misses, and after cache deletes. If a new value is already present, its index entries stay. Every key that still has a value stays indexed, including stale values and keys without a TTL.
 
 A contended member whose tags cannot be verified after retries stays indexed and counts toward `invalidationMaxKeys`. If it takes the result over the limit, invalidation fails before deleting any matching value. A sweep is not a consistent snapshot.
 
-With `slidingTtl`, Redis compares the exact bytes read, not the identity of the key or its previous TTL. If the value is absent or has different bytes at extension time, the hit can still be returned, but no write-back occurs. A key restored with identical bytes can still receive the extension. Sliding reads remove an undecodable payload only when those same bytes are still present.
+With `slidingTtl`, Redis extends the TTL only if the stored bytes still match the bytes that were read. If the value is gone or its bytes changed, the read can still return a hit, but Redis writes nothing. A key restored with identical bytes can still get the extension. A sliding read removes a value it cannot decode only while those same bytes are still stored.
 
-With `gracefulDegradation`, failed or skipped cache reads are not treated as evidence that index entries are stale. An automatic miss-cleanup error on the authoritative Redis store is reported without blocking the origin fetch. If the shared layer is already degraded, the fetched value is returned without writing or indexing it. A failed index update after an origin write, or cooldown after an acknowledged origin write, does not reject the fetched result; LayerCache attempts to discard only the payload from that write. If Redis rejects cleanup, or an unacknowledged write reaches Redis later, the payload can remain until explicitly removed or its TTL (if set) expires. This is best-effort cleanup, not an atomic value-and-tag write. Explicit writes, tag lookups, and sweeps still surface index failures.
+With `gracefulDegradation`, a failed or skipped cache read does not count as proof that index entries are stale. If cleanup after a miss fails on the authoritative Redis store, Layercache reports the error and still calls the origin. If the shared layer is already degraded, Layercache returns the fetched value without writing or indexing it.
 
-**Redis permissions for pruning.** Allow both the value and index prefixes for the shared Redis account. Redis checks the key arguments to `EVAL` before running the script; read-only key access for the value prefix can be rejected (verified on Redis 7.0). Keep key access limited to the two prefixes rather than granting access to the whole database. In addition to the RedisLayer and regular tag-index permissions, allow:
+The fetched result is also not rejected when an index update fails after an origin write, or when the layer enters cooldown after an acknowledged origin write. In both cases, Layercache tries to discard only the value from that write. If Redis rejects the cleanup, or an unacknowledged write reaches Redis later, the value can stay until you remove it or its TTL (if set) expires. This cleanup is best-effort, not an atomic write of value and tags. Explicit writes, tag lookups, and sweeps still report index failures.
+
+**Redis permissions for pruning.** Give the shared Redis account access to the value prefix and the index prefix, not to the whole database. Redis checks the key arguments to `EVAL` before it runs the script, and it can reject read-only access to the value prefix (verified on Redis 7.0). In addition to the RedisLayer and regular tag-index permissions, allow:
 
 | Where | Redis commands |
 |---|---|
@@ -1328,7 +1338,7 @@ With `gracefulDegradation`, failed or skipped cache reads are not treated as evi
 
 Allowing `EVAL` does not grant permission to its commands. The pruning script only reads the value key; its `SREM` and `DEL` act on index keys. It checks the set types and, when available, Redis command permissions before mutating any index keys. The restricted-permission fallback for tag updates does not apply to pruning or conditional sliding TTL. If the Redis account cannot run these commands, leave `authoritativeValuePrefix` unset.
 
-Read-driven pruning does not visit cold shards. For those, schedule one page per maintenance tick and pass the returned cursor to the next tick until it is null. The default argument starts a new pass; Redis SCAN COUNT is a hint and the number scanned can vary. Reset saved cursors when either shard count changes.
+Lookups do not prune shards that nobody reads. For those, schedule a job that prunes one page per run and passes the returned cursor to the next run until it is null. The default argument starts a new pass; Redis SCAN COUNT is a hint and the number scanned can vary. Reset saved cursors when either shard count changes.
 
 For a shard-count reduction, set `previousKnownKeysShards` to the old count (for example, `knownKeysShards: 2, previousKnownKeysShards: 3`). Prefix and pattern lookups and pruning sweeps still visit the old numbered shards, while writes use the new layout. Keep this setting while older writers or live entries depend on the retired shards. This does not require database-wide `SCAN`. Coordinate the change across writers. A completed sweep does not migrate live entries or entries without a TTL. Keep transition reads enabled until those entries are gone or have been repopulated under the new layout.
 
@@ -1342,11 +1352,11 @@ async function pruneTagIndexPage() {
 }
 ```
 
-Do not use this mode if values can survive independently in Memory, Disk, Cluster, another Redis database or a different client key-prefix namespace. All writers must use compatible payload-first tag tracking with the same data location; this mode does not support writers that reserve a tag before writing the corresponding payload. A Redis miss in those topologies does not prove an entry is gone. No migration or Redis 8 requirement is introduced.
+Do not use this mode if a value can still exist in Memory, Disk, Cluster, another Redis database or a different client key-prefix namespace. All writers must use compatible payload-first tag tracking with the same data location; this mode does not support writers that reserve a tag before writing the corresponding payload. A Redis miss in those topologies does not prove an entry is gone. No migration or Redis 8 requirement is introduced.
 
 ---
 
-## Event Hooks
+## Event hooks
 
 `CacheStack` extends `EventEmitter`:
 
@@ -1370,7 +1380,7 @@ cache.on('error', ({ event, context }) => logger.error(event, context))
 
 ---
 
-## Framework Integrations
+## Framework integrations
 
 ### Express
 
@@ -1454,7 +1464,7 @@ import Redis from 'ioredis'
 export class CacheModule {}
 ```
 
-> **Note:** The separate `@cachestack/nestjs` package was removed in v1.3.2. Import directly from `layercache` instead.
+> The separate `@cachestack/nestjs` package was removed in v1.3.2. Import directly from `layercache` instead.
 
 ### OpenTelemetry
 
@@ -1464,13 +1474,13 @@ import { createOpenTelemetryPlugin } from 'layercache'
 createOpenTelemetryPlugin(cache, tracer)
 ```
 
-By default the plugin exports `layercache.key_hash` instead of raw cache keys. Raw key attributes are available only when explicitly requested:
+By default, the plugin exports `layercache.key_hash` instead of raw cache keys. To export raw keys, ask for them:
 
 ```ts
 createOpenTelemetryPlugin(cache, tracer, { includeRawKeyAttributes: true })
 ```
 
-### Stats HTTP Handler
+### Stats HTTP handler
 
 ```ts
 import { createCacheStatsHandler } from 'layercache'
@@ -1484,7 +1494,7 @@ http.createServer(statsHandler).listen(9090)
 
 ## Admin CLI
 
-Inspect and manage Redis-backed caches from the terminal.
+Inspect and invalidate Redis-backed caches from the terminal.
 
 ```bash
 npx layercache stats      --redis redis://localhost:6379
@@ -1493,7 +1503,7 @@ npx layercache invalidate --redis redis://localhost:6379 --tag user:123
 npx layercache invalidate --redis redis://localhost:6379 --pattern "session:*"
 ```
 
-Full-cache invalidation requires `--force`, both for the default pattern and for every wildcard-only combination of `*` and `?` such as `*`, `**`, and `?*`:
+Invalidating the whole cache requires `--force`. That covers the default pattern and any pattern made only from `*` and `?`, such as `*`, `**`, and `?*`:
 
 ```bash
 npx layercache invalidate --redis redis://localhost:6379 --pattern "*" --force
@@ -1502,7 +1512,7 @@ npx layercache invalidate --redis redis://localhost:6379 --pattern "?*" --force
 
 ---
 
-## Debug Logging
+## Debug logging
 
 ```bash
 DEBUG=layercache:debug node server.js

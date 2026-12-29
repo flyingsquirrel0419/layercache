@@ -1,50 +1,47 @@
 ---
 title: "Documentation"
-description: "Production-ready multi-layer caching for Node.js"
+description: "Multi-layer caching for Node.js"
 ---
 
-Welcome to the Layercache documentation.
+Layercache puts memory, Redis, and disk behind one API. It prevents cache stampedes, invalidates keys by tag, serves stale values while refreshing, and reports metrics.
 
-Layercache stacks memory, Redis, and disk behind a single API with stampede prevention, tag invalidation, stale-while-revalidate, and full observability.
-
-## How It Works
+## How it works
 
 Every read follows the same path:
 
-1. Check **L1 Memory** first (fastest, in-process).
-2. If miss, check **L2 Redis** (shared across instances).
-3. If miss, check **L3 Disk** (persistent fallback).
-4. If all miss, run the **origin fetcher** once (single-flight).
-5. Backfill upper layers so next reads return faster.
+1. Check L1 memory, which lives in the process.
+2. On a miss, check L2 Redis, which all instances share.
+3. On a miss, check L3 disk, which survives restarts.
+4. If every layer misses, run the origin fetcher once, even when several callers are waiting.
+5. Write the value to the layers that missed, so the next read stops earlier.
 
-Layercache keeps responses stable under pressure with stale serving, circuit breakers, and timeout guards.
+When the origin is slow or failing, Layercache can serve stale values, open a circuit breaker, and time out stuck fetches.
 
-## Version 5.0 Highlights
+## Version 5.0 highlights
 
-Layercache 5.0 is a major release because it hardens cache isolation so authenticated responses are never served across users:
+Version 5.0 stops the framework integrations from serving one user’s authenticated response to another:
 
-- **Breaking:** `createTrpcCacheMiddleware` and `cacheGraphqlResolver` now require a `keyResolver` — the `allowImplicitContextCaching` option is removed. Implicit path+input or argument-only keys could not distinguish authenticated callers.
-- Express and Hono middlewares bypass implicit URL-only caching when requests carry authentication headers (`authorization`, `cookie`, `set-cookie`, `x-api-key`, `x-session-id`, `x-auth-token`, `x-forwarded-user`), so one user's authenticated response is never served to another. Provide a `keyResolver` to opt back in for safe keys.
-- `RedisInvalidationBus` supports `requireSignature` to fail fast when a signing secret is missing, preventing forged invalidation messages on shared Redis channels.
+- Breaking change. `createTrpcCacheMiddleware` and `cacheGraphqlResolver` now require a `keyResolver`. The `allowImplicitContextCaching` option is gone. Implicit path+input or argument-only keys could not distinguish authenticated callers.
+- Express and Hono middlewares bypass implicit URL-only caching when requests carry authentication headers (`authorization`, `cookie`, `set-cookie`, `x-api-key`, `x-session-id`, `x-auth-token`, `x-forwarded-user`). Provide a `keyResolver` to opt back in for safe keys.
+- `RedisInvalidationBus` supports `requireSignature`, which throws at construction when the signing secret is missing. Without signing, any client on a shared Redis channel can forge invalidation messages.
 - The test suite is split into unit and real-Redis Vitest projects, and docker-compose Redis uses the configurable `REDIS_PORT`.
 
 Read the [migration guide](./migration#upgrading-to-50) before upgrading an existing deployment.
 
-## Version 4.0 Highlights
+## Version 4.0 highlights
 
-Layercache 4.0 makes missing values unambiguous and hardens production coordination boundaries:
+Version 4.0 separates cache misses from stored `null` values and puts limits on internal queues:
 
-- Public cache reads return `undefined` on misses while preserving intentional cached `null` values.
-- Read-through fetchers cache `null` by default; `cacheNullValues: false` retains legacy null-as-absence behavior.
-- Structured `wrap()` keys use the collision-resistant `j2:` schema, and write ordering plus generation cleanup have finite limits.
-- Snapshot commits, signed invalidation, HTTP credential handling, destructive CLI patterns, and playground isolation are hardened.
-- Regression coverage includes the merged scheduler, snapshot, invalidation, and epoch rollover fixes.
+- Public cache reads return `undefined` on a miss, and a stored `null` stays `null`.
+- Read-through fetchers cache `null` by default; `cacheNullValues: false` keeps the old behavior, where `null` means absent.
+- Structured `wrap()` keys use the `j2:` schema, which prevents key collisions. Write ordering and generation cleanup have finite limits.
+- Snapshot commits, signed invalidation, HTTP credential handling, destructive CLI patterns, and playground isolation have stricter checks.
 
 Read the [migration guide](./migration#upgrading-to-40) before upgrading an existing deployment.
 
-## Quick Links
+## Where to go next
 
-- **[Getting Started](./getting-started)** — Install and configure your first cache stack
-- **[Tutorial](./tutorial)** — 10-step walkthrough of production features
-- **[API Reference](./api)** — Complete method and option documentation
-- **[Integrations](./integrations)** — Express, Fastify, NestJS, Hono, tRPC, GraphQL
+- [Getting started](./getting-started): install Layercache and configure your first cache stack
+- [Tutorial](./tutorial): ten steps, from a first stack to snapshots
+- [API reference](./api): every method and option
+- [Integrations](./integrations): Express, Fastify, NestJS, Hono, tRPC, GraphQL

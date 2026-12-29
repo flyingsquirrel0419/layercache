@@ -1,12 +1,12 @@
-# Migration Guide
+# Migration guide
 
-Step-by-step instructions for migrating to layercache from other caching libraries.
+Upgrade between layercache versions, or move from node-cache-manager, keyv, or cacheable.
 
 > [Back to README](../README.md)
 
 ---
 
-## Table of Contents
+## Table of contents
 
 - [Upgrading to 6.0](#upgrading-to-60)
 - [Upgrading to 5.0](#upgrading-to-50)
@@ -15,17 +15,17 @@ Step-by-step instructions for migrating to layercache from other caching librari
 - [From node-cache-manager](#from-node-cache-manager)
 - [From keyv](#from-keyv)
 - [From cacheable](#from-cacheable)
-- [Operational Migration Tips](#operational-migration-tips)
+- [Operational migration tips](#operational-migration-tips)
 
 ---
 
 ## Upgrading to 6.0
 
-- Distributed single-flight now defaults to a **3-second lease**, a **5-second waiter budget**, and a **60-second maximum hold**. Check deployments with custom lease or wait times: the waiter budget should outlive the initial lease, and only increase the maximum hold for known long-running fetches. Redis must permit the coordinator's Lua scripts to call `TIME`, `SET`, `GET`, `PEXPIRE`, and `DEL`. Older workers still use their own renewal behavior during a mixed-version rollout.
+- Distributed single-flight now defaults to a 3-second lease, a 5-second waiter timeout, and a 60-second maximum hold. If you set custom times, keep the waiter timeout longer than the initial lease. Increase the maximum hold only for fetches you know are slow. Redis must permit the coordinator’s Lua scripts to call `TIME`, `SET`, `GET`, `PEXPIRE`, and `DEL`. Older workers still use their own renewal behavior during a mixed-version rollout.
 - Lease-protected fetch results now write through to remote layers, even when write-behind is configured. Measure miss latency before rolling this out to a remote cache. Ordinary writes without a lease keep using the configured strategy.
 - Fetchers receive `context.signal`. Existing fetchers can ignore it, but passing it to the origin client stops work after timeout, disconnect or lease loss. If you construct a `CacheFetcherContext` in tests or adapters, supply an `AbortSignal`.
 - For a sharded deployment, use a single `RedisLayer` backed by `ioredis.Cluster`. Keep a separate key prefix for data, and keep the shared `RedisTagIndex` on a standalone or Sentinel-backed client.
-- `failureBackoff`, `evictOnError`, and conditional `expireByKey` are opt-in. Verify supported backends before relying on selective deletion. A conditional expiry does not invalidate other processes' in-memory copies.
+- `failureBackoff`, `evictOnError`, and conditional `expireByKey` are opt-in. Check that your backend supports selective deletion before you rely on it. A conditional expiry does not invalidate other processes’ in-memory copies.
 
 ## Upgrading to 5.0
 
@@ -37,12 +37,12 @@ If you are upgrading from 4.x or earlier, apply the 5.0 changes before rolling o
 
 ## Upgrading to 4.0
 
-Layercache 4.0 resolves [issue #90](https://github.com/flyingsquirrel0419/layercache/issues/90) by giving cache misses a JavaScript-native `undefined` result while preserving intentional `null` values.
+Layercache 4.0 resolves [issue #90](https://github.com/flyingsquirrel0419/layercache/issues/90). A miss now returns `undefined`, and a stored `null` stays `null`.
 
 ### Miss and null semantics
 
 - `get()`, `getOrSet()`, `mget()`, `wrap()`, and namespace reads return `undefined` on a miss or negative-cache hit.
-- `getOrThrow()` throws only for `undefined`; a cached `null` is returned normally.
+- `getOrThrow()` throws only for `undefined`. It returns a cached `null`.
 - Read-through fetchers cache `null` as a regular value by default. Set `cacheNullValues: false` only when your fetcher uses `null` to mean absence.
 - `getEntry()` keeps its metadata contract: it returns `null` when no entry exists and exposes negative entries with `kind: 'empty'`.
 - Custom `CacheLayer` implementations keep returning `null` from their low-level read methods. Only the public stack and namespace APIs changed.
@@ -60,11 +60,11 @@ Serializers retain their format-specific behavior: JSON omits `undefined` object
 
 ### Security and operational boundaries
 
-This release also deliberately changes cache and operator safety boundaries:
+Version 4.0 also adds these limits and checks:
 
-- Automatically derived structured `wrap()` argument keys now use the `j2:` schema. Existing `j:` entries are left to expire and will be cold misses; no data migration is required. Plain objects with reserved native `$type` tags (`Date`, `URL`, `RegExp`, `Map`, or `Set`) now throw instead of colliding with native values. Use a `keyResolver` when those objects are intentional inputs.
-- `generationCleanup: true` now stops after discovering 10,000 unique old-generation keys in one cleanup run. Set `generationCleanup: { batchSize, maxMatches }` to choose a lower deployment-specific bound. `maxMatches: false` is an explicit opt-out and should only be used when the keyspace is bounded elsewhere.
-- Write-through, write-behind, single-key, and `mset()` writes share finite ordering state. The defaults admit 10,000 pending key-write units, 10,000 active keys, and 1,000 pending operations per key. Tune `writeCoordination` for known bursts and handle `CacheWriteSaturationError` as backpressure rather than retrying without a limit.
+- Automatically derived structured `wrap()` argument keys now use the `j2:` schema. Existing `j:` entries expire on their own and read as misses, so you do not need to migrate data. Plain objects with reserved native `$type` tags (`Date`, `URL`, `RegExp`, `Map`, or `Set`) now throw instead of colliding with native values. Use a `keyResolver` if your functions take such objects.
+- `generationCleanup: true` now stops after discovering 10,000 unique old-generation keys in one cleanup run. Set `generationCleanup: { batchSize, maxMatches }` to choose a lower limit. `maxMatches: false` removes the limit. Use it only when something else limits the number of keys.
+- Write-through, write-behind, single-key, and `mset()` writes share one set of ordering limits. The defaults allow 10,000 pending key-write units, 10,000 active keys, and 1,000 pending operations per key. Tune `writeCoordination` for known bursts and slow down when you get `CacheWriteSaturationError`, instead of retrying without a limit.
 
 Wildcard-only CLI invalidation patterns now all require `--force`, including combinations of `*` and `?` such as `**` and `?*`.
 
@@ -72,11 +72,11 @@ Wildcard-only CLI invalidation patterns now all require `--force`, including com
 
 ## Upgrading to 3.0
 
-Layercache 3.0 is a major release because it changes a few operational defaults around Redis and HTTP cache keys.
+Version 3.0 changes defaults for Redis and for HTTP cache keys.
 
 ### RedisTagIndex known-key shards
 
-`RedisTagIndex` now defaults to 16 known-key shards. Existing deployments that used the older single-set layout at `<prefix>:keys` are still read for compatibility, but you should migrate before relying on the sharded layout in production:
+`RedisTagIndex` now defaults to 16 known-key shards. Existing deployments that used the older single-set layout at `<prefix>:keys` still work, but migrate before relying on the sharded layout in production:
 
 ```bash
 npx layercache migrate-tag-index \
@@ -85,7 +85,7 @@ npx layercache migrate-tag-index \
   --known-key-shards 16
 ```
 
-Use `knownKeysShards: 1` only when you intentionally need the legacy layout during a staged rollout.
+Use `knownKeysShards: 1` only if you need the older layout during a staged rollout.
 
 ### Production Redis URLs in the CLI
 
@@ -98,13 +98,13 @@ NODE_ENV=production npx layercache stats --redis redis://localhost:6379 --allow-
 
 ### Implicit HTTP cache keys
 
-Express and Hono middleware now bypass implicit URL-only caching when common sensitive query parameters are present. This avoids both storing secrets in cache keys and collapsing private responses into one scrubbed URL key. Provide a custom `keyResolver` when private responses are selected by query credentials.
+Express and Hono middleware now bypass implicit URL-only caching when common sensitive query parameters are present. This keeps secrets out of cache keys, and it stops different private responses from sharing one URL key with the secret removed. Provide a custom `keyResolver` when a query credential selects a private response.
 
 The sensitive parameter names are `access_token`, `api_key`, `apikey`, `auth`, `authorization`, `client_assertion`, `client_assertion_type`, `client_secret`, `code`, `credentials`, `id_token`, `jwt`, `password`, `private_key`, `refresh_token`, `secret`, `session`, `sessionid`, `session_id`, and `token`. The same list is documented in the integration options.
 
 ### DiskLayer protected entries
 
-When `DiskLayer` is configured with `encryptionKey` or `signingKey`, plaintext legacy entries are now rejected by default. If you need to read old plaintext files during a migration, enable `allowLegacyPlaintext: true` temporarily and disable it after the cache directory has been rewritten.
+When `DiskLayer` is configured with `encryptionKey` or `signingKey`, it now rejects older plaintext entries by default. To read them during a migration, set `allowLegacyPlaintext: true`, then remove it once the cache directory has been rewritten.
 
 ### OpenTelemetry key attributes
 
@@ -112,7 +112,7 @@ When `DiskLayer` is configured with `encryptionKey` or `signingKey`, plaintext l
 
 ### Generation persistence
 
-Persist generation rotations when several instances share the same cache:
+Store the generation number when several instances share a cache:
 
 ```ts
 import { CacheStack, RedisGenerationStore } from 'layercache'
@@ -129,20 +129,27 @@ cache.bumpGeneration(nextGeneration)
 
 ## From node-cache-manager
 
+The examples use node-cache-manager 7. Version 5 creates caches with `caching()` and `multiCaching()`, and its `reset()` is now `clear()`.
+
 ### Basic setup
 
-**Before (node-cache-manager):**
+Before (node-cache-manager):
 
 ```ts
-import { caching, multiCaching } from 'cache-manager'
-import { redisStore } from 'cache-manager-redis-yet'
+import { createCache } from 'cache-manager'
+import KeyvRedis from '@keyv/redis'
+import { CacheableMemory } from 'cacheable'
+import { Keyv } from 'keyv'
 
-const memoryCache = await caching('memory', { max: 100, ttl: 60 * 1000 })
-const redisCache = await caching(redisStore, { url: 'redis://localhost:6379', ttl: 300 * 1000 })
-const cache = multiCaching([memoryCache, redisCache])
+const cache = createCache({
+  stores: [
+    new Keyv({ store: new CacheableMemory({ lruSize: 100 }), ttl: 60_000 }),
+    new Keyv({ store: new KeyvRedis('redis://localhost:6379'), ttl: 300_000 })
+  ]
+})
 ```
 
-**After (layercache):**
+After (layercache):
 
 ```ts
 import { CacheStack, MemoryLayer, RedisLayer } from 'layercache'
@@ -162,17 +169,16 @@ const cache = new CacheStack([
 | `cache.set(key, val, ttl)` | `cache.set(key, val, { ttl })` | TTL in milliseconds |
 | `cache.get(key)` | `cache.get(key)` | Same API |
 | `cache.del(key)` | `cache.delete(key)` | Renamed |
-| `cache.reset()` | `cache.clear()` | Renamed |
+| `cache.clear()` | `cache.clear()` | Same (`reset()` in version 5) |
 | Per-store TTL | `ttl: { memory: 60_000, redis: 300_000 }` | Per-layer TTL map |
 | - | `cache.invalidateByTag(tag)` | New: tag invalidation |
 | - | `cache.wrap(prefix, fn)` | New: transparent function caching |
 
 ### Key differences
 
-- **TTL is in milliseconds**
-- **Auto backfill** is built in - no manual L1 warming needed
-- **Stampede prevention** is on by default
-- **Tag invalidation** replaces manual key tracking for group deletion
+- Every read fills L1 after an L2 hit. In node-cache-manager, `wrap()` does this but `get()` does not.
+- Concurrent misses can share one fetch across instances if you add a `RedisSingleFlightCoordinator`.
+- Tags replace your own lists of keys to delete together.
 
 ---
 
@@ -180,7 +186,7 @@ const cache = new CacheStack([
 
 ### Basic setup
 
-**Before (keyv):**
+Before (keyv):
 
 ```ts
 import Keyv from 'keyv'
@@ -192,7 +198,7 @@ await keyv.set('user:123', user, 60000)
 const user = await keyv.get('user:123')
 ```
 
-**After (layercache):**
+After (layercache):
 
 ```ts
 import { CacheStack, MemoryLayer, RedisLayer } from 'layercache'
@@ -220,10 +226,9 @@ const user = await cache.get('user:123')
 
 ### Key differences
 
-- **Multi-layer is native** - not a plugin. Reads cascade through layers with auto backfill.
-- **Read-through fetch** - pass a fetcher to `get()` and the cache handles misses automatically.
-- **TTL is in milliseconds.**
-- **Namespaces** work the same way conceptually but return a full-featured `CacheNamespace`.
+- Multiple layers need no plugin. A read tries each layer in order and fills the ones that missed.
+- Pass a fetcher to `get()` and the cache handles misses.
+- `namespace()` returns a `CacheNamespace` with the same methods as the cache.
 
 ---
 
@@ -231,7 +236,7 @@ const user = await cache.get('user:123')
 
 ### Basic setup
 
-**Before (cacheable):**
+Before (cacheable):
 
 ```ts
 import { Cacheable } from 'cacheable'
@@ -240,7 +245,7 @@ const cache = new Cacheable({ ttl: '1h' })
 await cache.set('key', value)
 ```
 
-**After (layercache):**
+After (layercache):
 
 ```ts
 import { CacheStack, MemoryLayer } from 'layercache'
@@ -253,25 +258,25 @@ await cache.set('key', value)
 
 ### Key differences
 
-- **TTL is numeric milliseconds** instead of string durations
-- **Multi-layer orchestration** with auto backfill across any number of layers
-- **Distributed consistency** via Redis pub/sub invalidation bus and shared tag index
-- **Stampede prevention** built in
-- **Richer invalidation** - tags, patterns, prefixes, and generation-based rotation
+- TTLs are numbers in milliseconds. Convert strings such as `'1h'`.
+- A stack can have any number of layers. cacheable has two, a primary and a secondary store.
+- A Redis pub/sub bus removes stale copies from other instances. It replaces the `sync` option in cacheable.
+- Concurrent misses can share one fetch across instances if you add a `RedisSingleFlightCoordinator`. cacheable shares it within one process.
+- You can invalidate by tag, pattern, prefix, or generation.
 
 ---
 
-## Operational Migration Tips
+## Operational migration tips
 
 ### Replace ad-hoc Redis key scans
 
-**Before:**
+Before:
 
 ```bash
 redis-cli --scan --pattern "user:*" | xargs redis-cli del
 ```
 
-**After:**
+After:
 
 ```bash
 npx layercache keys --redis redis://localhost:6379 --pattern "user:*"
@@ -280,7 +285,7 @@ npx layercache invalidate --redis redis://localhost:6379 --pattern "user:*"
 
 ### Replace manual prefill scripts
 
-**Before:**
+Before:
 
 ```ts
 // Custom warm-up script
@@ -290,7 +295,7 @@ for (const key of criticalKeys) {
 }
 ```
 
-**After:**
+After:
 
 ```ts
 await cache.warm(
@@ -305,7 +310,7 @@ await cache.warm(
 
 ### Replace custom stats endpoints
 
-**Before:**
+Before:
 
 ```ts
 app.get('/stats', (req, res) => {
@@ -313,7 +318,7 @@ app.get('/stats', (req, res) => {
 })
 ```
 
-**After:**
+After:
 
 ```ts
 import { createCacheStatsHandler } from 'layercache'
@@ -323,8 +328,8 @@ app.get('/cache/stats', createCacheStatsHandler(cache))
 
 ---
 
-## Need Help?
+## Get help
 
-If you run into issues during migration, [open an issue](https://github.com/flyingsquirrel0419/layercache/issues) with your current setup and we'll help you find the right approach.
+If something does not work during migration, [open an issue](https://github.com/flyingsquirrel0419/layercache/issues) and describe your current setup.
 
 > [Back to README](../README.md)

@@ -1,28 +1,28 @@
 ---
-title: "Cache Invalidation"
-description: "Strategies for invalidating cached data"
+title: "Cache invalidation"
+description: "Invalidate cached data by key, tag, pattern, prefix, or generation"
 ---
 
-# Cache Invalidation
+# Cache invalidation
 
-Cache invalidation is one of the hardest problems in distributed systems. layercache provides multiple strategies to invalidate cached data efficiently.
+You can invalidate keys by tag, pattern, or prefix, or change a generation number to invalidate everything at once.
 
-## Table of Contents
+## Table of contents
 
-- [Tag-Based Invalidation](#tag-based-invalidation)
-- [Batch Tag Invalidation](#batch-tag-invalidation)
-- [Pattern Invalidation](#pattern-invalidation)
-- [Prefix Invalidation](#prefix-invalidation)
-- [Generation-Based Versioning](#generation-based-versioning)
-- [Distributed Invalidation](#distributed-invalidation)
+- [Tag-based invalidation](#tag-based-invalidation)
+- [Batch tag invalidation](#batch-tag-invalidation)
+- [Pattern invalidation](#pattern-invalidation)
+- [Prefix invalidation](#prefix-invalidation)
+- [Generation-based versioning](#generation-based-versioning)
+- [Distributed invalidation](#distributed-invalidation)
 
 ---
 
-## Tag-Based Invalidation
+## Tag-based invalidation
 
 Tag keys when writing, then invalidate all keys with a given tag when data changes.
 
-### Basic Usage
+### Basic usage
 
 ```ts
 import { CacheStack, MemoryLayer, RedisLayer } from 'layercache'
@@ -41,7 +41,7 @@ await cache.set('user:123:profile', profile, { tags: ['user:123'] })
 await cache.invalidateByTag('user:123')
 ```
 
-### Multi-Tag Keys
+### Multi-tag keys
 
 A single key can have multiple tags:
 
@@ -55,9 +55,9 @@ await cache.invalidateByTag('author:123')  // Removes post:456
 await cache.invalidateByTag('category:tech')  // Removes post:456
 ```
 
-### Hierarchical Tagging
+### Hierarchical tagging
 
-Use tag hierarchies for flexible invalidation:
+Add tags at several levels, then invalidate at the level you need:
 
 ```ts
 // Product data with hierarchical tags
@@ -79,36 +79,36 @@ await cache.invalidateByTag('category:electronics')
 
 ---
 
-## Batch Tag Invalidation
+## Batch tag invalidation
 
 Invalidate keys matching multiple tags with `any` or `all` semantics.
 
-### Any Mode
+### Any mode
 
-Delete keys tagged with **any** of the specified tags:
+Delete keys that have at least one of the tags:
 
 ```ts
 // Invalidate keys tagged with 'users' OR 'posts'
 await cache.invalidateByTags(['users', 'posts'], 'any')
 ```
 
-Use case: Clear multiple related caches at once.
+Use it to clear several related groups at once.
 
 ```ts
 // Clear all user and post caches after database migration
 await cache.invalidateByTags(['users', 'posts', 'comments'], 'any')
 ```
 
-### All Mode
+### All mode
 
-Delete keys tagged with **all** of the specified tags:
+Delete keys that have every one of the tags:
 
 ```ts
 // Invalidate keys tagged with BOTH 'tenant:a' AND 'admin'
 await cache.invalidateByTags(['tenant:a', 'admin'], 'all')
 ```
 
-Use case: Invalidate specific cross-cutting concerns.
+Use it to clear only the keys where the tags overlap.
 
 ```ts
 // Invalidate all admin data for tenant A
@@ -123,14 +123,14 @@ await cache.invalidateByTags(['tenant:a', 'admin'], 'all')
 
 ---
 
-## Pattern Invalidation
+## Pattern invalidation
 
 Use glob-style patterns to match and delete keys.
 
-### Supported Patterns
+### Supported patterns
 
-- `*` - Match any sequence of characters
-- `?` - Match exactly one character
+- `*`: Match any sequence of characters
+- `?`: Match exactly one character
 
 ```ts
 // Delete all user keys
@@ -143,7 +143,7 @@ await cache.invalidateByPattern('session:*')
 await cache.invalidateByPattern('report:2024-04-*')
 ```
 
-### Pattern Validation
+### Pattern validation
 
 Patterns must be:
 - Non-empty
@@ -161,13 +161,13 @@ await cache.invalidateByPattern('')      // Empty
 await cache.invalidateByPattern('a\nb')  // Contains newline
 ```
 
-### Performance Considerations
+### Performance considerations
 
-Pattern invalidation requires scanning all known keys. For better performance:
+Pattern invalidation scans all known keys. To avoid slow scans:
 
-1. **Use prefix invalidation** when possible (faster)
-2. **Use tag-based invalidation** for complex queries (more flexible)
-3. **Avoid overly broad patterns** like `*` alone
+1. Use prefix invalidation when your keys share a prefix. It is faster.
+2. Use tags when the keys do not share a name pattern.
+3. Avoid broad patterns such as `*` alone.
 
 ```ts
 // SLOWER: Scans all keys
@@ -182,11 +182,11 @@ await cache.invalidateByTag('all')
 
 ---
 
-## Prefix Invalidation
+## Prefix invalidation
 
-Hierarchical prefix-based invalidation using efficient trie structures. Prefer this over pattern invalidation for hierarchical keys.
+Delete every key that starts with a prefix. For hierarchical keys, use this instead of a pattern.
 
-### Basic Usage
+### Basic usage
 
 ```ts
 // Set up hierarchical keys
@@ -201,9 +201,9 @@ await cache.invalidateByPrefix('user:123:')
 // Keeps: user:456:profile
 ```
 
-### Namespace Hierarchy
+### Namespace hierarchy
 
-Combine with namespaces for clean organization:
+Combine prefixes with namespaces:
 
 ```ts
 const tenantCache = cache.namespace('tenant:acme')
@@ -216,9 +216,9 @@ await tenantCache.set('posts:1', postData)
 await tenantCache.invalidateByPrefix('')
 ```
 
-### Trie-Based Performance
+### Trie-based performance
 
-Prefix invalidation uses a trie data structure for O(k) lookup where k is prefix length:
+Prefix invalidation finds the prefix in a trie in O(k) time, where k is the prefix length:
 
 ```ts
 // Fast: O(7) operations for 'user:123:'
@@ -230,11 +230,11 @@ await cache.invalidateByPattern('user:123:*')
 
 ---
 
-## Generation-Based Versioning
+## Generation-based versioning
 
-Add a generation prefix to every key and rotate it for instant bulk invalidation without scanning.
+Add a generation number to every key. When you change the number, all old keys become misses, with no scan.
 
-### Basic Usage
+### Basic usage
 
 ```ts
 // Create cache with generation
@@ -256,9 +256,9 @@ cache.bumpGeneration()  // Now generation 2
 await cache.set('user:123', newUserData)
 ```
 
-### Auto-Cleanup Old Generations
+### Auto-cleanup old generations
 
-Automatically delete keys from previous generations:
+Delete keys from old generations automatically:
 
 ```ts
 const cache = new CacheStack([...], {
@@ -271,9 +271,9 @@ const cache = new CacheStack([...], {
 cache.bumpGeneration()  // Cleans up g1 keys in batches
 ```
 
-### Use Cases
+### Use cases
 
-#### Deployment Invalidation
+#### Deployment invalidation
 
 ```ts
 // Deploy with new generation
@@ -286,7 +286,7 @@ const cache = new CacheStack([...], {
 // Every deployment starts with a fresh cache namespace
 ```
 
-#### Feature Flag Rollout
+#### Feature flag rollout
 
 ```ts
 // Rotate cache when enabling feature
@@ -301,7 +301,7 @@ async function enableNewFeature() {
 }
 ```
 
-#### Schema Migration
+#### Schema migration
 
 ```ts
 // Bump generation after schema change
@@ -315,15 +315,15 @@ async function migrateSchema() {
 
 ---
 
-## Distributed Invalidation
+## Distributed invalidation
 
-For multi-instance deployments, use distributed invalidation to keep memory caches in sync across servers.
+When you run several instances, use Redis to tell each one which memory entries to drop.
 
-### Redis Tag Index
+### Redis tag index
 
 [Redis tag pruning](/docs/api#prune-expired-redis-tag-members) is optional and requires a single RedisLayer using write-through. Keep it off when using write-behind. Members removed by pruning do not count toward `invalidationMaxKeys`; members retained after repeated concurrent changes do count.
 
-Share tag state across all servers using Redis:
+Share tags between all servers through Redis:
 
 ```ts
 import { RedisTagIndex } from 'layercache'
@@ -347,9 +347,9 @@ await cache.invalidateByTag('user:123')
 // All servers use the same Redis-backed tag lookup
 ```
 
-### Redis Invalidation Bus
+### Redis invalidation bus
 
-Pub/sub-based L1 invalidation for real-time memory cache consistency:
+Tell other instances to drop their L1 copies through Redis pub/sub:
 
 ```ts
 import { RedisInvalidationBus } from 'layercache'
@@ -377,9 +377,9 @@ await cache.set('user:123', userData)
 // -> Next read fetches fresh data from Redis
 ```
 
-### Full Distributed Setup
+### Full distributed setup
 
-Combine all distributed features for multi-instance consistency:
+Use the tag index and the invalidation bus together:
 
 ```ts
 import {
@@ -413,9 +413,9 @@ const cache = new CacheStack([
 })
 ```
 
-### Signed Invalidation Messages
+### Signed invalidation messages
 
-Set `signingSecret` on every instance that shares a Redis invalidation channel. Messages are signed with HMAC-SHA256 and rejected when the signature does not match, which prevents unrelated publishers on the same Redis from spoofing invalidation messages.
+Set `signingSecret` on every instance that shares a Redis invalidation channel. Layercache signs each message with HMAC-SHA256 and rejects messages whose signature does not match. Other publishers on the same Redis then cannot forge invalidations.
 
 ```ts
 const bus = new RedisInvalidationBus({
@@ -428,9 +428,9 @@ const bus = new RedisInvalidationBus({
 
 All producers and consumers on the same channel must use the same secret. Omit `signingSecret` only for trusted, isolated Redis channels or for compatibility with older deployments.
 
-### RedisTagIndex Shard Migration
+### RedisTagIndex shard migration
 
-`RedisTagIndex` now defaults `knownKeysShards` to 16. Existing deployments that used the previous single-set layout (`&lt;prefix&gt;:keys`) are still read for compatibility and emit a warning, but you should migrate them into the sharded layout:
+`RedisTagIndex` now defaults `knownKeysShards` to 16. It still reads the older single-set layout (`&lt;prefix&gt;:keys`) and logs a warning. Migrate that data into the sharded layout:
 
 ```bash
 npx layercache migrate-tag-index \
@@ -440,7 +440,7 @@ npx layercache migrate-tag-index \
   --require-tls
 ```
 
-### Invalidation Flow
+### Invalidation flow
 
 ```
 Server A                        Redis                          Server B
@@ -458,9 +458,9 @@ Server A                        Redis                          Server B
 
 ---
 
-## Best Practices
+## Recommendations
 
-### 1. Use Tags for Related Data
+### 1. Use tags for related data
 
 ```ts
 // GOOD: Tag related data
@@ -471,7 +471,7 @@ await cache.set('user:123:profile', profile, { tags: ['user:123'] })
 await cache.invalidateByTag('user:123')  // Invalidates all 3 keys
 ```
 
-### 2. Use Prefixes for Hierarchical Data
+### 2. Use prefixes for hierarchical data
 
 ```ts
 // GOOD: Hierarchical keys with prefix invalidation
@@ -481,14 +481,14 @@ await cache.set('tenant:acme:posts:1', data)
 await cache.invalidateByPrefix('tenant:acme:')  // Fast trie lookup
 ```
 
-### 3. Use Generations for Bulk Invalidation
+### 3. Use generations for bulk invalidation
 
 ```ts
 // GOOD: Generation for instant bulk invalidation
 cache.bumpGeneration()  // Invalidates everything immediately
 ```
 
-### 4. Avoid Overly Broad Patterns
+### 4. Avoid broad patterns
 
 ```ts
 // BAD: Too broad
@@ -501,9 +501,9 @@ await cache.invalidateByPattern('temp:*')
 await cache.invalidateByPrefix('temp:')
 ```
 
-### 5. Clean Up Tags on Delete
+### 5. Clean up tags on delete
 
-Tags are automatically removed when keys are deleted:
+Deleting a key also removes its tags:
 
 ```ts
 await cache.set('user:123', data, { tags: ['user:123'] })

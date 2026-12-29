@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="#quick-start">Quick start</a> · <a href="https://layercache.flyingsquirrel.me/demo">▶ Try the live demo</a> · <a href="./docs/api.md">API reference</a> · <a href="./docs/migration-guide.md">Migration</a>
+  <a href="#quick-start">Quick start</a> · <a href="https://layercache.flyingsquirrel.me/demo">Try the demo</a> · <a href="./docs/api.md">API reference</a> · <a href="./docs/migration-guide.md">Migration</a>
 </p>
 
 <p align="center">
@@ -21,7 +21,7 @@
 
 ## Quick start
 
-Start with memory, no Redis required. Requires Node.js 20 or newer.
+You need Node.js 20 or newer. This example uses memory only, without Redis.
 
 ```sh
 npm install layercache
@@ -48,7 +48,7 @@ await cache.disconnect()
 
 ## Demo
 
-[Run 100 simultaneous requests in your browser](https://layercache.flyingsquirrel.me/demo) and compare how many calls reach the origin with and without single-flight. No installation or sign-in.
+[Run 100 simultaneous requests in your browser](https://layercache.flyingsquirrel.me/demo) and compare how many calls reach the origin with and without single-flight. You do not need to install anything or sign in.
 
 <details>
 <summary>Watch the cache stampede demo</summary>
@@ -76,14 +76,14 @@ const cache = new CacheStack([
 ])
 ```
 
-Default request deduplication is per process. For multiple instances, configure [Redis single-flight](./docs/api.md#distributed-single-flight) to coordinate misses and a [Redis invalidation bus](./docs/api.md#cross-server-l1-invalidation) to invalidate remote memory copies.
+By default, requests are deduplicated within one process. For multiple instances, configure [Redis single-flight](./docs/api.md#distributed-single-flight) to coordinate misses and a [Redis invalidation bus](./docs/api.md#cross-server-l1-invalidation) to invalidate remote memory copies.
 
 ## Features
 
-- **Layered reads:** compose memory, Redis, and disk, and refill earlier layers after a hit deeper in the stack.
-- **Tag invalidation:** group related keys and invalidate the group when its source data changes.
-- **Freshness policies:** refresh stale entries in the background or serve them temporarily when the origin fails.
-- **Integration and visibility:** adapters for Express, Fastify, Hono, tRPC, and GraphQL, plus OpenTelemetry and Prometheus support.
+- **Layered reads.** Combine memory, Redis, and disk. A hit in a lower layer refills the layers above it.
+- **Tag invalidation.** Tag related keys and invalidate them together when their source data changes.
+- **Stale serving.** Refresh stale entries in the background, or serve them for a limited time when the origin fails.
+- **Integrations.** Adapters for Express, Fastify, Hono, tRPC, and GraphQL, and exports to OpenTelemetry and Prometheus.
 
 ## Documentation
 

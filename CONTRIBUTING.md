@@ -1,8 +1,8 @@
 # Contributing to layercache
 
-First off, thanks for considering contributing to layercache! Every contribution matters - whether it's a bug fix, documentation improvement, performance optimization, new adapter, or a well-written issue report.
+Bug fixes, documentation, performance work, new adapters, and issue reports are all welcome.
 
-## Getting Started
+## Getting started
 
 ```bash
 git clone https://github.com/flyingsquirrel0419/layercache
@@ -10,14 +10,14 @@ cd layercache
 npm install
 ```
 
-## Development Workflow
+## Development workflow
 
-1. **Fork** the repository and create a topic branch from `main`.
-2. **Implement** your change with tests and documentation updates where needed.
-3. **Run local checks** to make sure everything passes.
-4. **Submit** a PR with a clear summary of what changed and why.
+1. Fork the repository and create a topic branch from `main`.
+2. Make your change. Add tests and update the documentation where needed.
+3. Run the local checks.
+4. Open a PR that says what changed and why.
 
-## Local Checks
+## Local checks
 
 Run all checks before opening a PR:
 
@@ -28,11 +28,10 @@ npm run test:coverage # Vitest coverage report for PR coverage checks
 npm run build:all   # ESM + CJS build
 ```
 
-Coverage uploads are handled by CI. The upload step is non-blocking, but PRs
-that change behavior should keep local `npm run test:coverage` output from
-regressing unexpectedly.
+CI uploads coverage, and a failed upload does not block a PR. If you change
+behavior, run `npm run test:coverage` and check that coverage does not drop.
 
-Documentation changes should also be checked from the docs app:
+If you change documentation, also check the docs app:
 
 ```bash
 cd docs-web
@@ -46,18 +45,18 @@ Run tests in watch mode during development:
 npm run test:watch
 ```
 
-## Code Standards
+## Code standards
 
-- **Formatting** - Use [Biome](https://biomejs.dev/) formatting and lint rules. Run `npm run lint:fix` to auto-fix.
-- **Testing** - Add or update tests whenever behavior changes. We use [Vitest](https://vitest.dev/).
-- **Coverage** - Prefer focused regression tests for new branches, edge cases, and operational safeguards instead of broad snapshot-style assertions.
-- **Focus** - Keep changes focused. Avoid mixing unrelated work in one PR.
-- **Documentation** - Keep `README.md`, `docs/`, `docs-web/content/`, and `CHANGELOG.md` in sync with user-facing changes.
-- **Release scope** - Update `package.json`, `package-lock.json`, `docs-web/package.json`, `docs-web/package-lock.json`, and `CHANGELOG.md` together when a PR changes the next release version.
-- **Breaking changes** - Call out migration steps for runtime defaults, CLI behavior, cache-key semantics, Redis data layout, and framework middleware behavior.
-- **Types** - This is a TypeScript-first project. Maintain strong typing.
+- **Formatting.** Use [Biome](https://biomejs.dev/) formatting and lint rules. Run `npm run lint:fix` to auto-fix.
+- **Testing.** Add or update tests whenever behavior changes. We use [Vitest](https://vitest.dev/).
+- **Coverage.** Write small regression tests for new branches, edge cases, and safety limits. Avoid broad snapshot assertions.
+- **Scope.** Keep unrelated work in separate PRs.
+- **Documentation.** Keep `README.md`, `docs/`, `docs-web/content/`, and `CHANGELOG.md` in sync with user-facing changes.
+- **Release scope.** Update `package.json`, `package-lock.json`, `docs-web/package.json`, `docs-web/package-lock.json`, and `CHANGELOG.md` together when a PR changes the next release version.
+- **Breaking changes.** Call out migration steps for runtime defaults, CLI behavior, cache-key semantics, Redis data layout, and framework middleware behavior.
+- **Types.** Keep public and internal code fully typed.
 
-## Project Structure
+## Project structure
 
 ```
 src/
@@ -82,49 +81,44 @@ docs-web/               # Rspress documentation site and browser playground
 .github/workflows/      # Validation, release, and GitHub Pages deployment
 ```
 
-## What to Contribute
+## What to contribute
 
-Here are some areas where contributions are especially welcome:
+- Bug fixes, with a regression test
+- Documentation fixes and missing examples
+- Benchmarks and performance improvements
+- Cache layers for other backends, such as SQLite, DynamoDB, or Cloudflare KV
+- Middleware for frameworks that layercache does not support yet
+- Tests for edge cases
 
-- **Bug fixes** - Found a bug? A fix with a regression test is the best kind of contribution.
-- **Documentation** - Typos, unclear explanations, missing examples - all improvements welcome.
-- **Performance** - Profiled something slow? Benchmarks and optimizations are great.
-- **New cache layers** - Adapters for other backends (e.g., SQLite, DynamoDB, Cloudflare KV).
-- **Framework integrations** - Middleware for frameworks not yet supported.
-- **Test coverage** - More edge cases, more scenarios, more confidence.
+## Reporting issues
 
-## Reporting Issues
-
-When filing a bug report, please include:
+In a bug report, include:
 
 - A clear description of the problem
 - Reproduction steps or a minimal example
 - Expected vs. actual results
 - Node.js version, layercache version, and relevant runtime details
-- If applicable, the cache layer configuration you're using
+- If applicable, the cache layer configuration you’re using
 
-## Suggesting Features
+## Suggesting features
 
-Feature requests are welcome! Please include:
+In a feature request, include:
 
-- The use case / problem you're trying to solve
-- A proposed API or behavior (even rough ideas help)
-- Any alternatives you've considered
+- The problem you want to solve
+- A proposed API or behavior, even a rough one
+- Alternatives you considered
 
 ## Community
 
-Participation in this project is governed by the [Code of Conduct](./CODE_OF_CONDUCT.md). Please be respectful and constructive.
+Everyone who takes part in this project must follow the [Code of Conduct](./CODE_OF_CONDUCT.md).
 
----
-
-Thank you for helping make layercache better!
 
 
 ### Redis Cluster integration test
 
-With Redis 7's `redis-server` and `redis-cli` on your PATH, run
+With Redis 7’s `redis-server` and `redis-cli` on your PATH, run
 `sh tests/cluster/start.sh` in one terminal. It starts a disposable loopback
-cluster (three primaries and three replicas) on ports 17300–17305. Once the
+cluster (three primaries and three replicas) on ports 17300 to 17305. Once the
 fixture is ready, run the following from another terminal:
 
 ```sh

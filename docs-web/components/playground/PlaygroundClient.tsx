@@ -60,7 +60,7 @@ export function PlaygroundClient() {
 
     stopRunner();
 
-    // Main-thread kill timer — still fires when the worker thread is stuck in a sync loop.
+    // Main-thread kill timer. It still fires when the worker thread is stuck in a sync loop.
     const runner = runPlaygroundInSandbox({
       code,
       onMessage: (event) => {

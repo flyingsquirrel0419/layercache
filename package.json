@@ -1,7 +1,7 @@
 {
   "name": "layercache",
   "version": "6.1.0",
-  "description": "Production-ready multi-layer caching for Node.js. Stack memory + Redis + disk behind one API with stampede prevention, tag invalidation, stale serving, and full observability.",
+  "description": "Multi-layer caching for Node.js. Stack memory, Redis, and disk behind one API, with stampede prevention, tag invalidation, stale serving, and metrics.",
   "keywords": [
     "cache",
     "caching",

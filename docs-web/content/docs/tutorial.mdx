@@ -1,30 +1,30 @@
 ---
 title: "Tutorial"
-description: "A step-by-step guide to setting up and operating layercache in production"
+description: "Set up a layercache stack, then add invalidation, stale serving, monitoring, and snapshots"
 ---
 
-# Tutorial: Getting Started with layercache
+# Tutorial: getting started with layercache
 
-A step-by-step guide to setting up and operating layercache in production.
+Set up a layercache stack, then add invalidation, stale serving, monitoring, and snapshots.
 
-## Table of Contents
+## Table of contents
 
-1. [Create a Cache Stack](#1-create-a-cache-stack)
-2. [Basic Read-Through Caching](#2-basic-read-through-caching)
-3. [Warm Critical Keys at Startup](#3-warm-critical-keys-at-startup)
-4. [Wrap Service Methods](#4-wrap-service-methods)
-5. [Use Namespaces for Organization](#5-use-namespaces-for-organization)
-6. [Set Up Tag-Based Invalidation](#6-set-up-tag-based-invalidation)
-7. [Configure Stale Serving](#7-configure-stale-serving)
-8. [Add Resilience](#8-add-resilience)
-9. [Monitor with Stats & Metrics](#9-monitor-with-stats--metrics)
-10. [Snapshot Before Deploys](#10-snapshot-before-deploys)
+1. [Create a cache stack](#1-create-a-cache-stack)
+2. [Basic read-through caching](#2-basic-read-through-caching)
+3. [Warm critical keys at startup](#3-warm-critical-keys-at-startup)
+4. [Wrap service methods](#4-wrap-service-methods)
+5. [Use namespaces for organization](#5-use-namespaces-for-organization)
+6. [Set up tag-based invalidation](#6-set-up-tag-based-invalidation)
+7. [Configure stale serving](#7-configure-stale-serving)
+8. [Add resilience](#8-add-resilience)
+9. [Monitor with stats & metrics](#9-monitor-with-stats--metrics)
+10. [Snapshot before deploys](#10-snapshot-before-deploys)
 
 ---
 
-## 1. Create a Cache Stack
+## 1. Create a cache stack
 
-Start with a two-layer setup: fast in-memory L1 and shared Redis L2.
+Start with two layers, L1 in memory and L2 in Redis.
 
 ```ts
 import { CacheStack, MemoryLayer, RedisLayer } from 'layercache'
@@ -44,17 +44,17 @@ const cache = new CacheStack([
 })
 ```
 
-**Why this setup?**
-- Memory (L1) handles repeated reads with ~0.01ms latency
-- Redis (L2) provides shared state across instances with ~0.5ms latency
-- Compression reduces Redis memory usage for large values
-- Graceful degradation keeps the cache working even if Redis goes down
+What each part does:
+- Memory (L1) answers repeated reads in ~0.01ms.
+- Redis (L2) shares values between instances and answers in ~0.5ms.
+- Compression lowers Redis memory use for large values.
+- Graceful degradation skips Redis while it is down.
 
 ---
 
-## 2. Basic Read-Through Caching
+## 2. Basic read-through caching
 
-The simplest pattern: fetch on miss, cache automatically.
+`get()` runs the fetcher on a miss and caches the result.
 
 ```ts
 // Fetcher runs once on miss, result fills all layers
@@ -76,9 +76,9 @@ const user = await cache.get<User>('user:123', () => db.findUser(123), {
 
 ---
 
-## 3. Warm Critical Keys at Startup
+## 3. Warm critical keys at startup
 
-Pre-populate the cache before traffic arrives:
+Fill the cache before traffic arrives:
 
 ```ts
 await cache.warm(
@@ -91,13 +91,13 @@ await cache.warm(
 )
 ```
 
-Higher `priority` values load first. `continueOnError` ensures one failed fetch doesn't block the rest.
+Higher `priority` values load first. With `continueOnError`, one failed fetch does not stop the rest.
 
 ---
 
-## 4. Wrap Service Methods
+## 4. Wrap service methods
 
-Turn any async function into a cached function with automatic key derivation:
+Turn an async function into a cached one. Layercache derives the key from the arguments:
 
 ```ts
 const getUser = cache.wrap('user', (id: number) => db.findUser(id), {
@@ -121,9 +121,9 @@ const searchProducts = cache.wrap(
 
 ---
 
-## 5. Use Namespaces for Organization
+## 5. Use namespaces for organization
 
-Scope cache operations to avoid key collisions:
+Give each area of the app its own key prefix to avoid collisions:
 
 ```ts
 const users = cache.namespace('users')
@@ -143,9 +143,9 @@ await tenantUsers.set('1', data)   // stored as "tenant:acme:users:1"
 
 ---
 
-## 6. Set Up Tag-Based Invalidation
+## 6. Set up tag-based invalidation
 
-Tag keys when writing, invalidate groups when data changes:
+Tag keys when you write them, then invalidate the whole group when the data changes:
 
 ```ts
 // Tag related data together
@@ -173,9 +173,9 @@ const cache = new CacheStack([...], { tagIndex })
 
 ---
 
-## 7. Configure Stale Serving
+## 7. Configure stale serving
 
-Keep serving cached data even after expiry while refreshing in the background:
+Serve an expired value while Layercache refreshes it in the background:
 
 ```ts
 const config = await cache.get('app:config', fetchConfig, {
@@ -185,7 +185,7 @@ const config = await cache.get('app:config', fetchConfig, {
 })
 ```
 
-Combined with **refresh-ahead** to proactively refresh before expiry:
+Add `refreshAhead` to refresh a value before it expires:
 
 ```ts
 const leaderboard = await cache.get('leaderboard', fetchLeaderboard, {
@@ -196,9 +196,9 @@ const leaderboard = await cache.get('leaderboard', fetchLeaderboard, {
 
 ---
 
-## 8. Add Resilience
+## 8. Add resilience
 
-Protect your app from cascading failures:
+Keep serving requests when a cache layer or the origin fails:
 
 ```ts
 const cache = new CacheStack([...], {
@@ -218,7 +218,7 @@ const cache = new CacheStack([...], {
 
 ---
 
-## 9. Monitor with Stats & Metrics
+## 9. Monitor with stats & metrics
 
 ### Quick stats check
 
@@ -261,7 +261,7 @@ npx layercache keys  --redis redis://localhost:6379 --pattern "user:*"
 
 ---
 
-## 10. Snapshot Before Deploys
+## 10. Snapshot before deploys
 
 Save cache state before restarting:
 
@@ -273,7 +273,7 @@ await cache.persistToFile('./cache-snapshot.json')
 await cache.restoreFromFile('./cache-snapshot.json')
 ```
 
-Or transfer between instances in-memory:
+Or pass the state between instances in memory:
 
 ```ts
 const snapshot = await cache.exportState()
@@ -282,9 +282,9 @@ await anotherCache.importState(snapshot)
 
 ---
 
-## Next Steps
+## Next steps
 
-- [API Reference](./api) - Full API documentation
-- [Migration Guide](./migration) - Switching from another library
-- [Comparison](./comparison) - Feature comparison with alternatives
-- [Observability](./observability) - Performance measurement and monitoring
+- [API reference](./api): every method and option
+- [Migration guide](./migration): switch from another library
+- [Comparison](./comparison): Layercache next to other caching libraries
+- [Observability](./observability): metrics, health checks, and tracing
