@@ -427,15 +427,18 @@ Serve cache statistics as JSON over HTTP.
 
 ### Basic usage
 
+Use your application's authorization callback (`authorizeStatsRequest` from your own `./auth` module). It must deny requests without valid admin authorization, including when authorization is unconfigured. Without a callback, the handler denies requests by default (403).
+
 ```tsx
-import { createCacheStatsHandler } from 'layercache'
+import { CacheStack, MemoryLayer, createCacheStatsHandler } from 'layercache'
+import { authorizeStatsRequest } from './auth'
 import http from 'node:http'
 
 const cache = new CacheStack([
   new MemoryLayer({ ttl: 60_000 })
 ])
 
-const handler = createCacheStatsHandler(cache)
+const handler = createCacheStatsHandler(cache, { authorize: authorizeStatsRequest })
 
 const server = http.createServer(handler)
 server.listen(9090)
@@ -443,23 +446,11 @@ server.listen(9090)
 
 ### With authorization
 
-```tsx
-const handler = createCacheStatsHandler(cache, {
-  authorize: async (req) => {
-    const authHeader = req.headers['authorization']
-    return authHeader === `Bearer ${process.env.API_KEY}`
-  },
-  unauthorizedStatusCode: 401
-})
-```
+The callback returns a boolean or a promise of a boolean. A denied request returns 403 by default; set `unauthorizedStatusCode` if your application's authentication policy requires another denial status.
 
 ### Public access
 
-```tsx
-const handler = createCacheStatsHandler(cache, {
-  allowPublicAccess: true
-})
-```
+The public-access option is deprecated. Keep authorization enabled when deploying the stats endpoint.
 
 ### Response format
 
