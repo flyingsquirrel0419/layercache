@@ -253,6 +253,10 @@ await cache.clear()
 
 ### Key differences
 
+#### TTL units {#ttl-is-in-milliseconds}
+
+Both libraries use millisecond TTLs. This is not a migration difference.
+
 #### Backfill on every read {#auto-backfill}
 
 In node-cache-manager, `wrap()` fills L1 after an L2 hit, but `get()` does not:
@@ -577,10 +581,13 @@ app.get('/stats', (req, res) => {
 
 After:
 
+Use your application's authorization callback (`authorizeStatsRequest` from your own `./auth` module). It must deny requests without valid admin authorization, including when authorization is unconfigured. Without a callback, the handler denies requests by default (403).
+
 ```tsx
 import { createCacheStatsHandler } from 'layercache'
+import { authorizeStatsRequest } from './auth'
 
-app.get('/cache/stats', createCacheStatsHandler(cache))
+app.get('/cache/stats', createCacheStatsHandler(cache, { authorize: authorizeStatsRequest }))
 ```
 
 ### Replace manual tag tracking

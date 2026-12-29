@@ -5,8 +5,7 @@
 | Version | Supported |
 | ------- | --------- |
 | 6.x | Yes |
-| 5.x | Security fixes only |
-| < 5.0.0 | No |
+| < 6.0.0 | No |
 
 ## Reporting a vulnerability
 

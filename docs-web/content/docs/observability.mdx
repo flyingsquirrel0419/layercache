@@ -361,11 +361,14 @@ Serve cache statistics as JSON over HTTP.
 
 ### Basic usage
 
+Use your application's authorization callback (`authorizeStatsRequest` from your own `./auth` module). It must deny requests without valid admin authorization, including when authorization is unconfigured. Without a callback, the handler denies requests by default (403).
+
 ```tsx
 import { createCacheStatsHandler } from 'layercache'
+import { authorizeStatsRequest } from './auth'
 import http from 'node:http'
 
-const handler = createCacheStatsHandler(cache)
+const handler = createCacheStatsHandler(cache, { authorize: authorizeStatsRequest })
 
 const server = http.createServer(handler)
 server.listen(9090)
@@ -373,26 +376,21 @@ server.listen(9090)
 
 ### With Express
 
+Use your application's authorization callback (`authorizeStatsRequest` from your own `./auth` module). It must deny requests without valid admin authorization, including when authorization is unconfigured. Without a callback, the handler denies requests by default (403).
+
 ```tsx
 import express from 'express'
 import { createCacheStatsHandler } from 'layercache'
+import { authorizeStatsRequest } from './auth'
 
 const app = express()
 
-app.get('/cache/stats', createCacheStatsHandler(cache))
+app.get('/cache/stats', createCacheStatsHandler(cache, { authorize: authorizeStatsRequest }))
 ```
 
 ### With authorization
 
-```tsx
-const handler = createCacheStatsHandler(cache, {
-  authorize: async (req) => {
-    const apiKey = req.headers['x-api-key']
-    return apiKey === process.env.STATS_API_KEY
-  },
-  unauthorizedStatusCode: 401
-})
-```
+The callback returns a boolean or a promise of a boolean. A denied request returns 403 by default; set `unauthorizedStatusCode` if your application's authentication policy requires another denial status.
 
 ### Response format
 

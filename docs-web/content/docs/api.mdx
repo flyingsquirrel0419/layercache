@@ -1419,11 +1419,14 @@ createOpenTelemetryPlugin(cache, tracer, { includeRawKeyAttributes: true })
 
 ### Stats HTTP handler
 
+Use your application's authorization callback (`authorizeStatsRequest` from your own `./auth` module). It must deny requests without valid admin authorization, including when authorization is unconfigured. Without a callback, the handler denies requests by default (403).
+
 ```ts
 import { createCacheStatsHandler } from 'layercache'
+import { authorizeStatsRequest } from './auth'
 import http from 'node:http'
 
-const statsHandler = createCacheStatsHandler(cache)
+const statsHandler = createCacheStatsHandler(cache, { authorize: authorizeStatsRequest })
 http.createServer(statsHandler).listen(9090)
 ```
 

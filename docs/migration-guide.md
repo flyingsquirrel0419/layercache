@@ -176,6 +176,10 @@ const cache = new CacheStack([
 
 ### Key differences
 
+<a id="ttl-is-in-milliseconds"></a>
+
+Both libraries use millisecond TTLs. This is not a migration difference.
+
 - Every read fills L1 after an L2 hit. In node-cache-manager, `wrap()` does this but `get()` does not.
 - Concurrent misses can share one fetch across instances if you add a `RedisSingleFlightCoordinator`.
 - Tags replace your own lists of keys to delete together.
@@ -320,10 +324,13 @@ app.get('/stats', (req, res) => {
 
 After:
 
+Use your application's authorization callback (`authorizeStatsRequest` from your own `./auth` module). It must deny requests without valid admin authorization, including when authorization is unconfigured. Without a callback, the handler denies requests by default (403).
+
 ```ts
 import { createCacheStatsHandler } from 'layercache'
+import { authorizeStatsRequest } from './auth'
 
-app.get('/cache/stats', createCacheStatsHandler(cache))
+app.get('/cache/stats', createCacheStatsHandler(cache, { authorize: authorizeStatsRequest }))
 ```
 
 ---
