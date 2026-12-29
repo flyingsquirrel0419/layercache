@@ -1,6 +1,7 @@
 import { HomeLayout as BasicHomeLayout } from "@rspress/core/theme-original";
 import { PackageManagerTabs } from "@rspress/core/theme-original";
 import { HomeLanding } from "@/components/home/HomeLanding";
+import "./index.css";
 
 function HomeLayout() {
   return (

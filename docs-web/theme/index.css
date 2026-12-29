@@ -1,0 +1,18 @@
+/* Flat brand color for the hero name and main button, in both color schemes. */
+:root,
+html.dark {
+  --rp-home-hero-title-bg: var(--rp-c-brand-dark);
+  --rp-home-background-bg: none;
+}
+
+/* Same side margin as the sections below the hero. */
+@media (width <= 600px) {
+  .rp-home-hero {
+    padding-inline: 20px;
+  }
+}
+
+/* Pages with no sidebar and no outline get an empty menu bar from the theme. */
+.rp-doc-layout__menu:not(:has(button)) {
+  display: none;
+}

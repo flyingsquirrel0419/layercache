@@ -43,9 +43,7 @@ export function StampedeDemo() {
   }
 
   return (
-    <section className={styles.demo} aria-labelledby="stampede-demo-title">
-      <p className={styles.eyebrow}>LAYERCACHE · INTERACTIVE DEMO</p>
-      <h1 id="stampede-demo-title">100 requests. How many hit the origin?</h1>
+    <section className={`${styles.demo} rp-not-doc`} aria-label="Stampede demo">
       <p className={styles.intro}>
         When a popular key expires, every caller can rush to fetch it again.
         Run the same burst with and without Layercache’s single-flight guard.
@@ -60,7 +58,7 @@ export function StampedeDemo() {
           if (event.key === "Enter") event.stopPropagation();
         }}
       >
-        {running ? "Running…" : counts ? "Run again" : "Run 100 requests"}
+        {running ? "Running" : counts ? "Run again" : "Run 100 requests"}
       </button>
       <div className={styles.grid}>
         <article className={styles.card}>
@@ -83,15 +81,15 @@ export function StampedeDemo() {
         </article>
       </div>
       <p className={styles.status} role="status">
-        {running ? "Sending both bursts…" : failed ? "The demo couldn’t finish. Try again." : counts
+        {running ? "Sending both bursts" : failed ? "The demo couldn’t finish. Try again." : counts
           ? `${counts.completed} of ${TOTAL} requests completed with Layercache. ${counts.baseline - counts.guarded} origin calls avoided.`
-          : "Run the demo to see the measured call counts."}
+          : null}
       </p>
       <p className={styles.note}>
         Runs Layercache’s real single-flight guard against a simulated origin in this browser.
         This is a same-key, single-process demo, not a Redis or latency benchmark.
       </p>
-      <a className={styles.link} href="./playground">Explore the code playground →</a>
+      <a className={styles.link} href="./playground">Explore the code playground</a>
     </section>
   );
 }

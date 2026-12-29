@@ -14,7 +14,7 @@ try {
   const runButton = page.getByRole("button", { name: "Run", exact: true });
   await runButton.click();
 
-  await page.getByRole("button", { name: "Running...", exact: true }).waitFor({
+  await page.getByRole("button", { name: "Running", exact: true }).waitFor({
     state: "visible",
     timeout: 5000,
   });
@@ -32,7 +32,7 @@ try {
   );
 
   await page
-    .locator("text=Execution timed out (30s limit) — worker terminated")
+    .locator("text=Execution timed out after 30 s and was stopped")
     .waitFor({ state: "visible", timeout: 5000 });
 
   console.log("E2E timeout recovery verified");
