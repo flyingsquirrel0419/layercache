@@ -13,9 +13,7 @@ function makeCache() {
   return new CacheStack([new MemoryLayer({ ttl: 60_000 })])
 }
 
-// ---------------------------------------------------------------------------
 // Sensitive HTTP header detection
-// ---------------------------------------------------------------------------
 describe('hasSensitiveHttpCacheHeaders', () => {
   it('returns false for falsy and non-object inputs', () => {
     expect(hasSensitiveHttpCacheHeaders(undefined)).toBe(false)
@@ -35,9 +33,7 @@ describe('hasSensitiveHttpCacheHeaders', () => {
   })
 })
 
-// ---------------------------------------------------------------------------
 // HTTP stats handler
-// ---------------------------------------------------------------------------
 describe('createCacheStatsHandler', () => {
   it('rejects public access by default', async () => {
     const cache = makeCache()
@@ -87,9 +83,7 @@ describe('createCacheStatsHandler', () => {
   })
 })
 
-// ---------------------------------------------------------------------------
 // Fastify plugin
-// ---------------------------------------------------------------------------
 describe('createFastifyLayercachePlugin', () => {
   it('decorates fastify with cache', async () => {
     const cache = makeCache()
@@ -304,9 +298,7 @@ describe('createFastifyLayercachePlugin', () => {
   })
 })
 
-// ---------------------------------------------------------------------------
 // GraphQL resolver wrapper
-// ---------------------------------------------------------------------------
 describe('cacheGraphqlResolver', () => {
   it('caches resolver results', async () => {
     const cache = makeCache()
@@ -396,9 +388,7 @@ describe('HTTP cache middlewares', () => {
   })
 })
 
-// ---------------------------------------------------------------------------
 // tRPC middleware
-// ---------------------------------------------------------------------------
 describe('createTrpcCacheMiddleware', () => {
   it('caches procedure results', async () => {
     const cache = makeCache()
@@ -540,9 +530,7 @@ describe('createTrpcCacheMiddleware', () => {
   })
 })
 
-// ---------------------------------------------------------------------------
 // Express middleware
-// ---------------------------------------------------------------------------
 describe('createExpressCacheMiddleware', () => {
   it('passes cache errors to next(error)', async () => {
     const cache = new CacheStack([new MemoryLayer({ ttl: 60_000 })])

@@ -47,7 +47,7 @@ export function isStoredValueEnvelope(value: unknown): value is StoredValueEnvel
     return false
   }
 
-  // Reject unreasonably large timestamps (> 10 years from now)
+  // Reject timestamps more than 10 years from now.
   const maxTimestamp = Date.now() + 10 * 365 * 24 * 60 * 60 * 1_000
   if (typeof v.freshUntil === 'number' && v.freshUntil > maxTimestamp) {
     return false

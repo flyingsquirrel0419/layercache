@@ -20,7 +20,7 @@ export class CircuitBreakerManager {
 
   /**
    * Throws if the circuit is open for the given key.
-   * Automatically resets if the cooldown has elapsed.
+   * Resets the circuit if the cooldown has passed.
    */
   assertClosed(key: string, options: CacheCircuitBreakerOptions | undefined): void {
     const state = this.breakers.get(key)
@@ -99,7 +99,7 @@ export class CircuitBreakerManager {
 
     const now = Date.now()
 
-    // First pass: remove expired entries (cooldown elapsed)
+    // First remove breakers that are not open.
     for (const [key, state] of this.breakers.entries()) {
       if (this.breakers.size <= this.maxEntries) {
         return
@@ -113,7 +113,7 @@ export class CircuitBreakerManager {
       return
     }
 
-    // Second pass: remove oldest entries by createdAt (LRU)
+    // Then remove the oldest by creation time.
     const sorted = [...this.breakers.entries()].sort((a, b) => a[1].createdAt - b[1].createdAt)
     for (const [key] of sorted) {
       if (this.breakers.size <= this.maxEntries) {

@@ -3,7 +3,7 @@ import type { Cluster, Redis } from 'ioredis'
 import type { CacheFailureBackoffAttempt, CacheFailureBackoffStore } from '../types'
 
 interface RedisFailureBackoffStoreOptions {
-  /** Existing ioredis client; the store does not own or close it. */
+  /** Existing ioredis client. The store does not close it. */
   client: Redis | Cluster
   /** Use a dedicated prefix, separate from cache data and unique per logical cache. */
   prefix?: string
@@ -15,8 +15,8 @@ interface RedisFailureBackoffStoreOptions {
 
 const COOLDOWN = 'cooldown'
 
-// Concurrent attempts share the current generation. The first failure wins;
-// neither late failures nor failures from before a successful write can restore it.
+// Concurrent attempts share a generation, and the first failure starts the
+// cooldown. A late failure, or one from before a successful write, is ignored.
 const BEGIN_ATTEMPT_SCRIPT = `
 local state = redis.call("get", KEYS[1])
 if state == ARGV[1] then
@@ -44,7 +44,7 @@ end
 return 0
 `
 
-/** Shares per-key fetch-failure cooldowns without rewriting cached payloads. */
+/** Shares the cooldown after a failed fetch between processes. Cached values do not change. */
 export class RedisFailureBackoffStore implements CacheFailureBackoffStore {
   private readonly client: Redis | Cluster
   private readonly prefix: string
@@ -73,7 +73,7 @@ export class RedisFailureBackoffStore implements CacheFailureBackoffStore {
       this.client.eval(BEGIN_ATTEMPT_SCRIPT, 1, this.redisKey(key), COOLDOWN, randomUUID(), this.attemptTtlMs)
     )
     // ioredis can return Redis integers as strings (stringNumbers: true),
-    // so the reply tag, not the payload's JS type, identifies a cooldown.
+    // so the reply tag, not the payload’s JS type, identifies a cooldown.
     if (Array.isArray(state) && state.length === 2) {
       const [kind, payload] = state
       if (kind === 'attempt' && typeof payload === 'string' && payload.length > 0) return { token: payload }

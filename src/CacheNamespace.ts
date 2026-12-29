@@ -26,8 +26,7 @@ import type {
 /**
  * Prefix-scoped view over a `CacheStack`.
  *
- * All keys and tags passed through the namespace are qualified with the
- * namespace prefix, while metrics are tracked separately for namespace usage.
+ * The namespace adds its prefix to every key and tag, and keeps its own metrics.
  */
 export class CacheNamespace {
   private static readonly metricsMutexes = new WeakMap<CacheStack, Mutex>()
@@ -52,7 +51,7 @@ export class CacheNamespace {
   }
 
   /**
-   * Alias for `get(key, fetcher, options)` that makes the get-or-set behavior explicit.
+   * Alias for `get(key, fetcher, options)`.
    */
   async getOrSet<T>(key: string, fetcher: CacheFetcher<T>, options?: CacheGetOptions): Promise<T | undefined> {
     return this.trackMetrics(() => this.cache.getOrSet(this.qualify(key), fetcher, this.qualifyGetOptions(options)))
@@ -75,7 +74,7 @@ export class CacheNamespace {
   }
 
   /**
-   * Like `get()`, but throws `CacheMissError` instead of returning `null`.
+   * Like `get()`, but throws `CacheMissError` instead of returning `undefined`.
    */
   async getOrThrow<T>(key: string, fetcher?: CacheFetcher<T>, options?: CacheGetOptions): Promise<T> {
     return this.trackMetrics(() => this.cache.getOrThrow(this.qualify(key), fetcher, this.qualifyGetOptions(options)))
@@ -279,7 +278,7 @@ export class CacheNamespace {
   }
 
   /**
-   * Warms entries after qualifying each key and tag with this namespace prefix.
+   * Warms entries, with this namespace prefix added to each key and tag.
    */
   warm(entries: CacheWarmEntry[], options?: CacheWarmOptions): Promise<void> {
     return this.cache.warm(
@@ -321,7 +320,7 @@ export class CacheNamespace {
   }
 
   /**
-   * Qualifies a raw key with this namespace prefix.
+   * Adds this namespace prefix to a raw key.
    */
   qualify(key: string): string {
     return `${this.prefix}:${key}`

@@ -25,10 +25,10 @@ interface OpenTelemetryPluginOptions {
 }
 
 /**
- * Lightweight OpenTelemetry instrumentation for a CacheStack instance.
+ * Records CacheStack operations as OpenTelemetry spans.
  *
- * This implementation subscribes to CacheStack operation hooks instead of
- * monkey-patching instance methods, so it can coexist with other plugins.
+ * It listens to CacheStack events and does not patch methods, so it works
+ * alongside other plugins.
  */
 export function createOpenTelemetryPlugin(
   cache: CacheStack,
@@ -39,7 +39,7 @@ export function createOpenTelemetryPlugin(
 
   const onStart = (event: CacheOperationStart): void => {
     try {
-      // Evict stale spans if the map grows too large (orphaned from missing operation-end)
+      // End the oldest span when the map is full. Its operation-end event never came.
       if (spans.size >= MAX_SPANS) {
         const oldest = spans.keys().next().value
         if (oldest !== undefined) {
@@ -49,7 +49,7 @@ export function createOpenTelemetryPlugin(
       }
       spans.set(event.id, tracer.startSpan(event.name, { attributes: sanitizeAttributes(event.attributes, options) }))
     } catch {
-      // Swallow tracer errors to avoid breaking cache operations
+      // A tracer error must not break a cache operation.
     }
   }
 
@@ -69,7 +69,7 @@ export function createOpenTelemetryPlugin(
         span.recordException?.(event.error)
       }
     } catch {
-      // Swallow tracer errors to avoid breaking cache operations
+      // A tracer error must not break a cache operation.
     }
     span.end()
   }

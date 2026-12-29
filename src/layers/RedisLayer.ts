@@ -29,7 +29,7 @@ redis.call("DEL", KEYS[1])
 return 1
 `
 
-// Compare the original binary payload, not a re-serialization of the decoded value.
+// Compare the original bytes. Serializing the decoded value again could change them.
 const MUTATE_IF_UNCHANGED = `
 local current = redis.call('GET', KEYS[1])
 if current == false or current ~= ARGV[1] then return 0 end
@@ -71,12 +71,12 @@ interface RedisLayerOptions {
   compressionThreshold?: number
   /**
    * Maximum number of bytes allowed after decompression.
-   * Prevents decompression bomb attacks. Defaults to 64 MiB.
+   * Protects against compression bombs. Defaults to 64 MiB.
    */
   decompressionMaxBytes?: number
   /** Maximum compressed bytes accepted before decompression. Defaults to 4 MiB. */
   decompressionMaxInputBytes?: number
-  /** Maximum allowed decompression expansion ratio. Defaults to 10 000. */
+  /** Maximum allowed decompression expansion ratio. Defaults to 10,000. */
   decompressionMaxRatio?: number
   /**
    * Per-command timeout in milliseconds for Redis round-trips.
@@ -88,7 +88,7 @@ interface RedisLayerOptions {
 }
 
 /**
- * Redis-backed cache layer for shared cross-process cache state.
+ * Redis-backed cache layer, shared between processes.
  */
 export class RedisLayer implements CacheLayer {
   readonly name: string
@@ -194,7 +194,7 @@ export class RedisLayer implements CacheLayer {
       return false
     }
 
-    // Reading for comparison must not rewrite a fallback encoding or delete corrupt data.
+    // This read is only for the comparison. Do not rewrite or delete the value.
     const stored = await this.deserializeOrDelete(key, payload, false)
     if (stored === null) {
       return false
@@ -249,7 +249,7 @@ export class RedisLayer implements CacheLayer {
     )
   }
 
-  /** Writes a batch; not atomic across keys or slots. */
+  /** Writes a batch. It is not atomic across keys or slots. */
   async setMany(entries: CacheLayerSetManyEntry[]): Promise<void> {
     if (entries.length === 0) {
       return
@@ -366,7 +366,7 @@ export class RedisLayer implements CacheLayer {
     const remaining = await this.runCommand(`ttl(${this.displayKey(key)})`, () =>
       this.client.pttl(this.withPrefix(key))
     )
-    // -2 = key does not exist, -1 = key exists but no TTL
+    // -2 means the key does not exist. -1 means it has no TTL.
     if (remaining < 0) {
       return null
     }
@@ -374,7 +374,7 @@ export class RedisLayer implements CacheLayer {
   }
 
   /**
-   * Returns the number of keys under this layer's prefix.
+   * Returns the number of keys under this layer’s prefix.
    */
   async size(): Promise<number> {
     if (!this.prefix) {
@@ -415,8 +415,8 @@ export class RedisLayer implements CacheLayer {
   }
 
   /**
-   * Deletes all keys matching the layer's prefix in batches to avoid
-   * loading millions of keys into memory at once.
+   * Deletes all keys with the layer’s prefix, in batches, so they are never all
+   * in memory at once.
    */
   async clear(): Promise<void> {
     if (!this.prefix && !this.allowUnprefixedClear) {
@@ -430,13 +430,13 @@ export class RedisLayer implements CacheLayer {
     }
   }
 
-  /** Returns unique keys under this layer's prefix without the prefix included. */
+  /** Returns unique keys under this layer’s prefix without the prefix included. */
   async keys(): Promise<string[]> {
     this.assertBulkKeyOwnership('keys')
     return [...(await this.scanKeys())].map((key) => key.slice(this.prefix.length))
   }
 
-  /** Visits keys under this layer's prefix, one SCAN page at a time. */
+  /** Visits keys under this layer’s prefix, one SCAN page at a time. */
   async forEachKey(visitor: (key: string) => void | Promise<void>): Promise<void> {
     this.assertBulkKeyOwnership('forEachKey')
     for await (const keys of this.scanPages()) {
@@ -453,7 +453,7 @@ export class RedisLayer implements CacheLayer {
 
     const cluster = this.cluster
     if (cluster.status !== 'ready') {
-      // Queues behind topology discovery (also initiates a lazy connection).
+      // Waits until the client knows the cluster nodes. Also opens a lazy connection.
       await this.runCommand('cluster-ready()', () => cluster.ping())
     }
     const primaries = cluster.nodes('master')
@@ -464,7 +464,7 @@ export class RedisLayer implements CacheLayer {
   }
 
   private async *scanPages(): AsyncGenerator<string[]> {
-    // Redis MATCH is a glob; the layer prefix is always literal.
+    // MATCH takes a glob, so escape the prefix.
     const pattern = `${Array.from(this.prefix, (char) => ('\\*?[]'.includes(char) ? `\\${char}` : char)).join('')}*`
     for (const primary of await this.primaryClients()) {
       let cursor = '0'
@@ -564,7 +564,7 @@ export class RedisLayer implements CacheLayer {
         }
         return value
       } catch {
-        // try next serializer
+        // Try the next serializer.
       }
     }
 
@@ -583,8 +583,7 @@ export class RedisLayer implements CacheLayer {
           : this.client.eval(DELETE_IF_UNCHANGED_SCRIPT, 1, redisKey, '1', expectedPayload)
       )
     } catch (deleteError) {
-      // Log but don't throw — the original deserialization failure is the primary issue.
-      // The corrupted key will be retried on next access.
+      // Log and continue. The next read of the key tries again.
       const displayKey = key.length > 64 ? `${key.slice(0, 64)}...` : key
       console.warn(`[layercache] RedisLayer: failed to delete corrupted key "${displayKey}"`, deleteError)
     }
@@ -614,8 +613,8 @@ export class RedisLayer implements CacheLayer {
   }
 
   /**
-   * Compresses the payload asynchronously if compression is enabled and the
-   * payload exceeds the threshold. This avoids blocking the event loop.
+   * Compresses the payload if compression is on and the payload is above the
+   * threshold. It is async, so it does not block the event loop.
    */
   private async encodePayload(payload: string | Buffer): Promise<string | Buffer> {
     if (!this.compression) {
@@ -634,8 +633,8 @@ export class RedisLayer implements CacheLayer {
   }
 
   /**
-   * Decompresses the payload asynchronously if a compression header is present.
-   * Enforces a maximum decompressed size to prevent decompression bomb attacks.
+   * Decompresses the payload if it has a compression header. The size limits
+   * protect against compression bombs.
    */
   private async decodePayload(payload: string | Buffer): Promise<string | Buffer> {
     if (!Buffer.isBuffer(payload)) {

@@ -41,8 +41,8 @@ function normalizeValue(value: unknown, ancestors: WeakSet<object>): unknown {
     }
 
     const suppliedType = Object.hasOwn(value, '$type') ? (value as Record<string, unknown>).$type : undefined
-    // Native values use these internal tags in the canonical form. Accepting
-    // the same tags from plain objects would let different inputs share a key.
+    // Native values such as Date use these tags. A plain object with the same tag
+    // could share a key with one of them.
     if (typeof suppliedType === 'string' && RESERVED_TYPE_TAGS.has(suppliedType)) {
       throw new TypeError(`Reserved cache-key type tag: ${suppliedType}.`)
     }

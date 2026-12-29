@@ -2,15 +2,16 @@ export class PatternMatcher {
   /**
    * Tests whether a glob-style pattern matches a value.
    * Supports `*` (any sequence of characters) and `?` (any single character).
-   * Uses a two-pointer algorithm to avoid ReDoS vulnerabilities and
-   * quadratic memory usage on long patterns/keys.
+   * Uses two pointers instead of a regular expression, so a pattern cannot cause
+   * ReDoS.
    */
   static matches(pattern: string, value: string): boolean {
     return PatternMatcher.matchLinear(pattern, value)
   }
 
   /**
-   * Linear-time glob matching with O(1) extra memory.
+   * Backtracks only to the last `*`. Uses constant memory, and at worst takes time
+   * proportional to the pattern length times the value length.
    */
   private static matchLinear(pattern: string, value: string): boolean {
     let patternIndex = 0

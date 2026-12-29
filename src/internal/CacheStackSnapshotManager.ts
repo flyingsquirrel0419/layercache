@@ -199,8 +199,8 @@ export class CacheStackSnapshotManager {
   }
 
   private sanitizeSnapshotValue(value: unknown): unknown {
-    // Always run explicit sanitization to ensure prototype-pollution protection
-    // even when a custom serializer is used that does not call sanitizeStructuredData.
+    // Sanitize here too, because a custom serializer may not remove keys that
+    // cause prototype pollution.
     const roundTripped = this.options.snapshotSerializer.deserialize(this.options.snapshotSerializer.serialize(value))
     return sanitizeStructuredData(roundTripped, {
       label: 'Snapshot value',

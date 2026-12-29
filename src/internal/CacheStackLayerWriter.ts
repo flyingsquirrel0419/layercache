@@ -69,7 +69,7 @@ export class CacheStackLayerWriter {
     const clearEpoch = fence?.clearEpoch ?? this.options.maintenance.currentClearEpoch()
     const keyEpoch = fence?.keyEpoch ?? this.options.maintenance.currentKeyEpoch(key)
     const canStart = fence?.canStart
-    // Deferred writes can run after the coordinator releases the lease.
+    // Do not defer writes under a lease. They could run after it is released.
     const shouldDefer = (layer: CacheLayer) => !canStart && this.options.shouldWriteBehind(layer)
     const immediateOperations: Array<() => Promise<void>> = []
     const deferredOperations: Array<{ layer: CacheLayer; operation: () => Promise<void> }> = []
@@ -190,7 +190,7 @@ export class CacheStackLayerWriter {
         let failure: { error: unknown } | undefined
         try {
           if (atomicWrite && acknowledgedEntries) {
-            // Preserve order for duplicate keys and commit each value/tag pair independently.
+            // Write one by one, so duplicate keys keep their order. Each value commits with its tags.
             for (const entry of activeEntries) {
               const original = entryByLayerEntry.get(entry)
               if (!original) continue
@@ -217,8 +217,8 @@ export class CacheStackLayerWriter {
           }
         }
 
-        // Clean up acknowledged writes even if a later entry failed. An
-        // unattempted, timed-out, or rejected entry isn't ours to delete.
+        // Clean up confirmed writes even if a later entry failed. Leave entries that
+        // were not tried, timed out, or were rejected, because they may not be ours.
         try {
           const staleKeys = new Set<string>()
           for (const entry of activeEntries) {
@@ -251,8 +251,8 @@ export class CacheStackLayerWriter {
         await this.options.maintenance.runSerializedWrites(keys, writeImmediate)
         return { clearEpoch, entryEpochs, acknowledgedEntries }
       } catch (error) {
-        // An atomic batch stops at the first failure, but earlier entries
-        // already committed. Send their normal notifications before rejecting.
+        // The batch stops at the first failure, but earlier entries are already
+        // written. Return them so their notifications go out before the error.
         return { clearEpoch, entryEpochs, acknowledgedEntries, failure: { error } }
       }
     }
@@ -292,8 +292,8 @@ export class CacheStackLayerWriter {
       failures.map((failure) => failure.reason)
     )
 
-    // Throw when every layer either rejected or was fulfilled via graceful degradation
-    // (handleLayerFailure returns null without re-throwing). Both paths indicate actual failure.
+    // Throw only when every layer rejected. A failure that graceful degradation
+    // handled counts as fulfilled here.
     if (failures.length === operations.length) {
       throw new AggregateError(
         failures.map((failure) => failure.reason),

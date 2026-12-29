@@ -742,7 +742,7 @@ describe('growth features', () => {
     // Emit operation-end for an operation that never had an operation-start
     cache.emit('operation-end', { id: 99999, success: true, result: undefined, error: undefined })
 
-    // Should not throw, and no span should be ended (since the span map didn't contain this id)
+    // Should not throw, and no span should be ended (since the span map didn’t contain this id)
     expect(endedSpans.length).toBe(0)
 
     plugin.uninstall()
@@ -763,7 +763,7 @@ describe('growth features', () => {
 
     const plugin = createOpenTelemetryPlugin(cache, tracer)
 
-    // Start some operations but don't complete them
+    // Start some operations but don’t complete them
     cache.emit('operation-start', { id: 1, name: 'op1', attributes: {} })
     cache.emit('operation-start', { id: 2, name: 'op2', attributes: {} })
     cache.emit('operation-start', { id: 3, name: 'op3', attributes: {} })

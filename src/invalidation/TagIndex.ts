@@ -3,14 +3,13 @@ import { PatternMatcher } from './PatternMatcher'
 
 interface TagIndexOptions {
   /**
-   * Maximum number of keys tracked in `knownKeys`. When exceeded, the oldest
-   * 10 % of keys are pruned to keep memory bounded.
+   * Maximum number of known keys. Above it, the index prunes the oldest 10%.
    * Defaults to 100,000.
    */
   maxKnownKeys?: number
   /**
-   * Minimum age before an existing key touch refreshes LRU order.
-   * Defaults to 1000ms to avoid delete/set churn on cache-hit hot paths.
+   * Minimum milliseconds between updates of a key’s position in the LRU order.
+   * Keeps frequent cache hits cheap. Defaults to 1,000.
    */
   touchRefreshIntervalMs?: number
 }

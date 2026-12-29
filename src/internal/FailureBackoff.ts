@@ -35,7 +35,7 @@ export class FailureBackoff {
     try {
       return await action()
     } catch (error) {
-      // Backoff is advisory; don't turn a backend outage into an origin outage.
+      // If the backoff store is down, keep fetching without a cooldown.
       this.logger.warn?.('failure-backoff-store-error', { key, operation, error })
     }
   }

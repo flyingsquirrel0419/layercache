@@ -58,8 +58,7 @@ export class RedisSingleFlightCoordinator implements CacheSingleFlightCoordinato
   }
 
   /**
-   * Executes `worker` when this process acquires the Redis lock; otherwise runs
-   * `waiter` while another process owns the work.
+   * Runs `worker` if this process gets the Redis lock. Otherwise runs `waiter`.
    */
   async execute<T>(
     key: string,
@@ -93,11 +92,11 @@ export class RedisSingleFlightCoordinator implements CacheSingleFlightCoordinato
         try {
           await release()
         } catch (releaseError) {
-          // Diagnostics cannot mask the worker's rejection, even if they fail.
+          // Always throw the worker’s error, even if this callback rejects.
           try {
             void Promise.resolve(options.onReleaseError?.(releaseError)).catch(() => undefined)
           } catch {
-            // A synchronous diagnostic failure must not mask it either.
+            // Or throws.
           }
         }
         throw workerError
@@ -121,8 +120,8 @@ export class RedisSingleFlightCoordinator implements CacheSingleFlightCoordinato
   ): CacheSingleFlightLease & { stop(): void } {
     const controller = new AbortController()
     const renewIntervalMs = renewInterval ?? Math.max(100, Math.floor(leaseMs / 2))
-    // Time commands from dispatch, not from the reply. Redis could apply the
-    // TTL immediately and the network could delay the response.
+    // Measure from when the command is sent. Redis may set the TTL at once, while
+    // the reply arrives late.
     const usableMs = (ttl: number) => ttl - Math.min(10, ttl / 10)
     const deadline = startedAt + usableMs(maxHoldMs)
     let expiresAt = startedAt + usableMs(leaseMs)
@@ -174,7 +173,7 @@ export class RedisSingleFlightCoordinator implements CacheSingleFlightCoordinato
             expiresAt = Math.min(deadline, renewedAt + usableMs(renewed))
             armExpiry()
           })
-          // A failed renewal cannot extend the last known validity window.
+          // If the renewal fails, the lease keeps its last known expiry.
           .catch(() => undefined)
           .finally(() => {
             renewing = false

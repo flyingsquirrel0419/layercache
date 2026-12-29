@@ -101,7 +101,7 @@ describe('Redis Cluster cache storage', () => {
       await writer.mset(entries)
       await expect(reader.mget(entries.map(({ key }) => ({ key })))).resolves.toEqual(entries.map(({ value }) => value))
 
-      // New stacks do not have the writer's local tag index, so discovery must scan Redis.
+      // New stacks do not have the writer’s local tag index, so discovery must scan Redis.
       const invalidator = new CacheStack([layer])
       try {
         await invalidator.invalidateByPrefix('prefix:')
@@ -253,7 +253,7 @@ describe('Redis Cluster cache storage', () => {
       const primaryBeforeFailover = owner
       const ownerId = await primaryBeforeFailover.cluster('MYID')
       // The data client can have a slot map from before replicas joined the
-      // new fixture. Use the primary's view to choose the test control client.
+      // new fixture. Use the primary’s view to choose the test control client.
       const replicaAddress = await vi.waitFor(
         async () => {
           const topology = await primaryBeforeFailover.cluster('NODES')

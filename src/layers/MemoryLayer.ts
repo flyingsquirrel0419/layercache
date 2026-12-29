@@ -12,8 +12,8 @@ export interface MemoryLayerSnapshotEntry {
 
 /**
  * Eviction policy applied when `maxSize` is reached.
- * - `lru` (default): evicts the Least Recently Used entry.
- * - `lfu`: evicts the Least Frequently Used entry.
+ * - `lru` (default): evicts the least recently used entry.
+ * - `lfu`: evicts the least frequently used entry.
  * - `fifo`: evicts the oldest inserted entry.
  */
 export type EvictionPolicy = 'lru' | 'lfu' | 'fifo'
@@ -36,9 +36,9 @@ export interface MemoryLayerOptions {
 interface MemoryEntry {
   value: unknown
   expiresAt: number | null
-  /** Access count — used by LFU to find the least-frequently-used entry. */
+  /** Access count, used for LFU eviction. */
   accessCount: number
-  /** Insertion timestamp in ms — used as a tiebreaker for LFU eviction. */
+  /** Insertion timestamp in milliseconds. Breaks ties in LFU eviction. */
   insertedAt: number
 }
 
@@ -97,15 +97,14 @@ export class MemoryLayer implements CacheLayer {
     }
 
     if (this.evictionPolicy === 'lru') {
-      // Re-insert to move to "most recently used" position in Map iteration order
+      // Re-insert the entry, so it becomes the last one in the Map.
       this.entries.delete(key)
       entry.accessCount += 1
       this.entries.set(key, entry)
     } else if (this.evictionPolicy === 'lfu') {
-      // Increment access count so the least-frequently-used entry can be found
       entry.accessCount += 1
     }
-    // FIFO: access does not affect eviction order — no update needed
+    // With FIFO, reads do not affect the eviction order.
 
     return entry.value as T
   }
@@ -297,7 +296,7 @@ export class MemoryLayer implements CacheLayer {
 
   private evict(): void {
     if (this.evictionPolicy === 'lru' || this.evictionPolicy === 'fifo') {
-      // Map insertion order = oldest for both LRU (re-inserts on access) and FIFO
+      // The first Map entry is the oldest for FIFO, and the least recently used for LRU.
       const oldestKey = this.entries.keys().next().value
       if (oldestKey !== undefined) {
         const entry = this.entries.get(oldestKey)
@@ -309,7 +308,7 @@ export class MemoryLayer implements CacheLayer {
       return
     }
 
-    // LFU: evict entry with smallest accessCount; break ties by insertedAt (oldest)
+    // For LFU, evict the lowest access count. On a tie, evict the oldest.
     let victimKey: string | undefined
     let minCount = Number.POSITIVE_INFINITY
     let minInsertedAt = Number.POSITIVE_INFINITY

@@ -40,9 +40,8 @@ export function hasSensitiveHttpCacheQuery(url: string): boolean {
 }
 
 /**
- * Checks whether the request carries any authentication-related headers that
- * make the response caller-specific. When these are present, implicit URL-only
- * caching would serve one user's authenticated data to another.
+ * Checks whether the request has authentication headers. The response can then
+ * depend on the caller, and a URL-only key would serve one user’s data to another.
  *
  * Accepts either a headers object (web `Headers`, a plain record, or an object
  * with a `get()`/`header()` accessor) or a request-like object with a nested
@@ -74,7 +73,7 @@ export function hasSensitiveHttpCacheHeaders(request: unknown): boolean {
   return false
 }
 
-/** Reads a single header value from an accessor-bearing or plain-record header object. */
+/** Reads one header from an object with a `get()`/`header()` method or from a plain record. */
 function readHeader(record: Record<string, unknown>, name: string): string | undefined | null {
   if (typeof record.get === 'function' || typeof record.header === 'function') {
     const method = (typeof record.get === 'function' ? record.get : record.header) as (

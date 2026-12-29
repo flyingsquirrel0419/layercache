@@ -33,7 +33,7 @@ export class MetricsCollector {
 
   /**
    * Records a read latency sample for the given layer.
-   * Maintains a rolling average and max using Welford's online algorithm.
+   * Keeps the mean (Welford’s algorithm), the maximum, and the sample count.
    */
   recordLatency(layerName: string, durationMs: number): void {
     this.recordLatencySample(this.data, layerName, durationMs)
@@ -65,7 +65,7 @@ export class MetricsCollector {
     }
 
     existing.count += 1
-    // Welford's online mean update: avg_n = avg_{n-1} + (x - avg_{n-1}) / n
+    // Welford’s update: avg_n = avg_{n-1} + (x - avg_{n-1}) / n
     existing.avgMs += (durationMs - existing.avgMs) / existing.count
     if (durationMs > existing.maxMs) {
       existing.maxMs = durationMs

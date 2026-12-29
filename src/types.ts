@@ -1,16 +1,14 @@
 /**
  * Values that can be stored in the cache.
  *
- * **Note:** `null` is technically allowed by this type but has ambiguous semantics
- * because `get()` returns `null` to indicate a cache miss. Storing `null` explicitly
- * via `set()` will work, but reading it back will be indistinguishable from a miss.
- * Consider using a sentinel value (e.g. `{ empty: true }`) instead of `null`.
+ * A stored `null` stays `null`. `get()` returns `undefined` on a miss, so the
+ * two never mix.
  */
 export type CacheValue = Record<string, unknown> | unknown[] | string | number | boolean | null
 
 /**
- * Thrown by `CacheStack.getOrThrow()` when no value is found for the given key
- * (fetcher returned null or no fetcher was provided and the key is absent).
+ * Thrown by `CacheStack.getOrThrow()` when `get()` would return `undefined`.
+ * A cached `null` does not throw.
  */
 export class CacheMissError extends Error {
   readonly key: string
@@ -22,7 +20,7 @@ export class CacheMissError extends Error {
   }
 }
 
-/** Thrown when bounded write coordination cannot safely admit more retained work. */
+/** Thrown when a write would exceed one of the `writeCoordination` limits. */
 export class CacheWriteSaturationError extends Error {
   readonly limit: number
   readonly scope: 'pending-writes' | 'active-keys' | 'per-key'
@@ -35,7 +33,7 @@ export class CacheWriteSaturationError extends Error {
   }
 }
 
-/** Per-layer millisecond values keyed by each layer's `name`. */
+/** Per-layer millisecond values keyed by each layer’s `name`. */
 export interface LayerTtlMap {
   /** Millisecond value for the named layer, or `undefined` to fall back. */
   [layerName: string]: number | undefined
@@ -50,15 +48,15 @@ export interface CacheEntryWriteOptions {
   tags?: string[]
   /** Fresh TTL in milliseconds, either uniform or per layer. */
   ttl?: number | LayerTtlMap
-  /** Dynamic TTL policy used instead of, or before falling back to, `ttl`. */
+  /** TTL policy used for layers where `ttl` is not set. */
   ttlPolicy?: CacheTtlPolicy
   /** TTL in milliseconds for cached null/empty results when negative caching is enabled. */
   negativeTtl?: number | LayerTtlMap
-  /** Extra window in milliseconds where stale values are returned while refresh runs in the background. */
+  /** Extra time in milliseconds to serve a stale value while a refresh runs in the background. */
   staleWhileRevalidate?: number | LayerTtlMap
-  /** Extra window in milliseconds where stale values are returned if refresh fails. */
+  /** Extra time in milliseconds to serve a stale value if the refresh fails. */
   staleIfError?: number | LayerTtlMap
-  /** Random +/- jitter in milliseconds applied to resolved TTLs to avoid synchronized expiry. */
+  /** Random milliseconds added to or subtracted from TTLs, so keys do not all expire at once. */
   ttlJitter?: number | LayerTtlMap
   /** Increase TTL for frequently accessed keys using the adaptive TTL policy. */
   adaptiveTtl?: boolean | CacheAdaptiveTtlOptions
@@ -78,40 +76,38 @@ export interface CacheContextOptionsContext {
 export interface CacheWriteOptions extends CacheEntryWriteOptions {
   /** Cache `undefined` results, and `null` when `cacheNullValues` is false, as empty entries. */
   negativeCache?: boolean
-  /** Cache `null` fetcher results as regular values. Defaults to true in v4. */
+  /** Cache `null` fetcher results as regular values. Defaults to true. */
   cacheNullValues?: boolean
-  /** Extend a key's TTL on fresh reads. */
+  /** Extend a key’s TTL on fresh reads. */
   slidingTtl?: boolean
   /** Refresh in the background when the remaining TTL is at or below this threshold in milliseconds. */
   refreshAhead?: number | LayerTtlMap
-  /** Circuit breaker controls for this operation's fetcher. */
+  /** Circuit breaker controls for this operation’s fetcher. */
   circuitBreaker?: CacheCircuitBreakerOptions
   /** Rate limit concurrent fetcher execution for this operation. */
   fetcherRateLimit?: CacheRateLimitOptions
   /**
-   * Optional predicate called with the fetcher's return value before caching.
-   * Return `false` to skip storing the value in the cache (but still return it
-   * to the caller). Useful for not caching failed API responses or empty results.
+   * Called with the fetched value before it is stored. Return `false` to give
+   * the value to the caller without caching it, for example when an API
+   * response failed.
    *
    * @example
    * cache.get('key', fetchData, { shouldCache: (v) => v.status === 200 })
    */
   shouldCache?: (value: unknown) => boolean
   /**
-   * Optional resolver that can override cache entry options using the current
-   * write context. This runs right before a value is stored, so callers can
-   * derive TTLs or tags from the fetched value instead of guessing upfront.
+   * Returns entry options for the value about to be stored. Use it to set the
+   * TTL or tags from the fetched value.
    *
-   * Returned values override any static entry options already present on the
-   * same object. Fetch controls like `shouldCache`, `negativeCache`,
-   * `cacheNullValues`,
-   * `refreshAhead`, or `circuitBreaker` are not affected.
+   * The returned options override the static ones on the same object. They do
+   * not affect fetch controls such as `shouldCache`, `negativeCache`,
+   * `cacheNullValues`, `refreshAhead`, or `circuitBreaker`.
    *
    * @example
    * cache.get('oauth:token', fetchToken, {
    *   ttl: 300_000,
    *   contextOptions: ({ value }) => ({
-   *     ttl: Math.max(1, Math.floor(((value as { refreshExpiresIn: number }).refreshExpiresIn ?? 0) / 1_000))
+   *     ttl: Math.max(1, (value as { refreshExpiresInMs: number }).refreshExpiresInMs)
    *   })
    * })
    */
@@ -120,7 +116,7 @@ export interface CacheWriteOptions extends CacheEntryWriteOptions {
 
 /** Options accepted by read-through `get()` operations. */
 export interface CacheGetOptions extends CacheWriteOptions {
-  /** Override the stack's fetch-failure cooldown in milliseconds; requires its shared backoff store. */
+  /** Override the stack’s fetch-failure cooldown in milliseconds; requires its shared backoff store. */
   failureBackoff?: number
   /**
    * Return true for fetcher errors that make a cached value unusable (for
@@ -175,7 +171,7 @@ export interface CacheMSetEntry<T> {
 
 /** Options for compare-and-set expiration of an exact key. */
 export interface CacheExpireOptions<T> {
-  /** Check each layer's current value. A false result leaves that copy unchanged. */
+  /** Check each layer’s current value. A false result leaves that copy unchanged. */
   when?: (value: T) => boolean | Promise<boolean>
   /** Prevent stale reads as well as fresh reads by deleting the matching copy. */
   hard?: boolean
@@ -184,7 +180,7 @@ export interface CacheExpireOptions<T> {
 /** Conditional update for a raw layer entry. A null result skips the update. */
 export type CacheLayerEntryMutation = { kind: 'replace'; value: unknown } | { kind: 'delete' } | null
 
-/** Interface that all cache backend implementations must satisfy. */
+/** Interface that every cache layer implements. */
 export interface CacheLayer {
   /** Human-readable unique layer name used for metrics and per-layer options. */
   readonly name: string
@@ -197,20 +193,19 @@ export interface CacheLayer {
   /** Read the raw stored value or envelope so CacheStack can resolve stale state. */
   getEntry?<T = unknown>(key: string): Promise<T | null>
   /**
-   * Bulk read fast-path. Implementations should return raw stored entries using
-   * the same semantics as `getEntry()` so CacheStack can resolve envelopes,
-   * stale windows, and negative-cache markers consistently.
+   * Read many keys at once. Return raw stored entries, as `getEntry()` does, so
+   * CacheStack can resolve envelopes, stale windows, and negative-cache markers.
    */
   getMany?<T>(keys: string[]): Promise<Array<T | null>>
   /**
    * Read the current entry, run the transform, and apply it only if the observed
-   * entry is still current. Replacements preserve the backend's existing TTL.
+   * entry is still current. Replacements preserve the backend’s existing TTL.
    */
   mutateEntryIfUnchanged?(
     key: string,
     transform: (stored: unknown) => CacheLayerEntryMutation | Promise<CacheLayerEntryMutation>
   ): Promise<boolean>
-  /** Bulk write entries; implementations may use this as an optimized fast path. */
+  /** Write many entries at once. */
   setMany?(entries: CacheLayerSetManyEntry[]): Promise<void>
   /** Store a raw value for `ttl` milliseconds, or without expiry when omitted. */
   set(key: string, value: unknown, ttl?: number): Promise<void>
@@ -222,7 +217,7 @@ export interface CacheLayer {
   deleteMany?(keys: string[]): Promise<void>
   /** Return known keys in this layer for pattern or prefix invalidation. */
   keys?(): Promise<string[]>
-  /** Visit known keys without materializing the full key list. */
+  /** Visit known keys one by one, without loading the full list. */
   forEachKey?(visitor: (key: string) => void | Promise<void>): Promise<void>
   /** Health check hook used by `CacheStack.healthCheck()`. */
   ping?(): Promise<boolean>
@@ -254,7 +249,7 @@ export interface CacheSerializer {
   deserialize<T>(payload: string | Buffer): T
 }
 
-/** Per-layer latency statistics (rolling window of sampled read durations). */
+/** Read latency of one layer since the metrics were last reset. */
 export interface CacheLayerLatency {
   /** Average read latency in milliseconds. */
   avgMs: number
@@ -300,7 +295,7 @@ export interface CacheMetricsSnapshot {
   hitsByLayer: Record<string, number>
   /** Miss counts grouped by layer name. */
   missesByLayer: Record<string, number>
-  /** Per-layer read latency statistics (sampled from successful reads). */
+  /** Read latency grouped by layer name. */
   latencyByLayer: Record<string, CacheLayerLatency>
   /** Timestamp (ms since epoch) when metrics were last reset. */
   resetAt: number
@@ -308,9 +303,9 @@ export interface CacheMetricsSnapshot {
 
 /** Computed hit-rate statistics derived from CacheMetricsSnapshot. */
 export interface CacheHitRateSnapshot {
-  /** Overall hit rate across all layers (0–1). */
+  /** Overall hit rate across all layers (0 to 1). */
   overall: number
-  /** Per-layer hit rates (0–1 each). */
+  /** Per-layer hit rates (0 to 1 each). */
   byLayer: Record<string, number>
 }
 
@@ -335,17 +330,17 @@ export interface CacheTagIndex {
   remove(key: string): Promise<void>
   /** Return keys currently associated with a tag. */
   keysForTag(tag: string): Promise<string[]>
-  /** Visit keys for a tag without materializing all results. */
+  /** Visit keys for a tag one by one, without loading the full list. */
   forEachKeyForTag?(tag: string, visitor: (key: string) => void | Promise<void>): Promise<void>
   /** Return known keys with the given prefix. */
   keysForPrefix?(prefix: string): Promise<string[]>
-  /** Visit known keys with the given prefix without materializing all results. */
+  /** Visit known keys with the given prefix one by one, without loading the full list. */
   forEachKeyForPrefix?(prefix: string, visitor: (key: string) => void | Promise<void>): Promise<void>
   /** Returns the tags associated with a specific key, or an empty array. */
   tagsForKey?(key: string): Promise<string[]>
   /** Return known keys matching a wildcard pattern. */
   matchPattern(pattern: string): Promise<string[]>
-  /** Visit known keys matching a wildcard pattern without materializing all results. */
+  /** Visit known keys matching a wildcard pattern one by one, without loading the full list. */
   forEachKeyMatchingPattern?(pattern: string, visitor: (key: string) => void | Promise<void>): Promise<void>
   /** Remove all index state. */
   clear(): Promise<void>
@@ -435,7 +430,7 @@ export interface CacheFailureBackoffStore {
 export interface CacheStackOptions {
   /** Logger instance, `true` for console debug logging, or `false`/omitted for quiet mode. */
   logger?: CacheLogger | boolean
-  /** Enable metrics collection. Currently metrics are always collected; this is kept for API compatibility. */
+  /** Has no effect. Metrics are always collected, and the option stays for compatibility. */
   metrics?: boolean
   /** Deduplicate concurrent local fetches for the same key. */
   stampedePrevention?: boolean
@@ -447,7 +442,7 @@ export interface CacheStackOptions {
   invalidationBus?: InvalidationBus
   /** Tag index implementation used for tag, prefix, and pattern discovery. */
   tagIndex?: CacheTagIndex
-  /** Generation number prefixed onto all keys for instant bulk invalidation. */
+  /** Generation number prefixed to every key. Changing it invalidates all older keys. */
   generation?: number
   /** Enable cleanup for keys from previous generations. */
   generationCleanup?: boolean | CacheGenerationCleanupOptions
@@ -457,9 +452,9 @@ export interface CacheStackOptions {
    * @deprecated Use `broadcastL1Invalidation` instead.
    */
   publishSetInvalidation?: boolean
-  /** Cache absence-like fetcher results as negative entries. */
+  /** Cache `undefined` fetcher results, and `null` when `cacheNullValues` is false, as empty entries. */
   negativeCaching?: boolean
-  /** Cache null fetcher results as regular values. Defaults to true in v4. */
+  /** Cache `null` fetcher results as regular values. Defaults to true. */
   cacheNullValues?: boolean
   /** Default negative-cache TTL in milliseconds. */
   negativeTtl?: number | LayerTtlMap
@@ -483,11 +478,11 @@ export interface CacheStackOptions {
   gracefulDegradation?: boolean | CacheDegradationOptions
   /** Write behavior: fail on any layer error (`strict`) or only if all layers fail (`best-effort`). */
   writePolicy?: 'strict' | 'best-effort'
-  /** Write immediately to all layers or queue writes behind the response path. */
+  /** Write to all layers at once (`write-through`), or queue writes to non-local layers (`write-behind`). */
   writeStrategy?: 'write-through' | 'write-behind'
   /** Queue controls used when `writeStrategy` is `write-behind`. */
   writeBehind?: CacheWriteBehindOptions
-  /** Finite admission limits shared by write-through, write-behind, and bulk writes. */
+  /** Limits on pending writes, shared by write-through, write-behind, and bulk writes. */
   writeCoordination?: CacheWriteCoordinationOptions
   /** Default fetcher rate limit settings. */
   fetcherRateLimit?: CacheRateLimitOptions
@@ -505,7 +500,7 @@ export interface CacheStackOptions {
   singleFlightPollMs?: number
   /** Interval in milliseconds for renewing distributed single-flight leases. */
   singleFlightRenewIntervalMs?: number
-  /** Base directory that constrains snapshot persistence paths, or `false` to disable path sandboxing. */
+  /** Directory that snapshot files must stay inside, or `false` to allow any path. */
   snapshotBaseDir?: string | false
   /** Maximum snapshot file size in bytes accepted during restore, or `false` to disable. */
   snapshotMaxBytes?: number | false
@@ -515,8 +510,7 @@ export interface CacheStackOptions {
   invalidationMaxKeys?: number | false
   /**
    * Maximum number of entries in `accessProfiles` and `circuitBreakers` maps
-   * before the oldest entries are pruned. Prevents unbounded memory growth.
-   * Defaults to 100 000.
+   * before the oldest entries are pruned. Defaults to 100,000.
    */
   maxProfileEntries?: number
 }
@@ -537,8 +531,8 @@ export interface CacheGenerationCleanupOptions {
   batchSize?: number
   /**
    * Maximum unique old-generation keys discovered in one cleanup run.
-   * Defaults to 10 000. Set to `false` only when another deployment-level
-   * memory bound is guaranteed.
+   * Defaults to 10,000. Set to `false` only when something else limits the
+   * number of keys.
    */
   maxMatches?: number | false
 }
@@ -565,7 +559,7 @@ export interface CacheCircuitBreakerOptions {
   /** Milliseconds before an open circuit allows another attempt. */
   cooldownMs?: number
   /**
-   * Failure scope. `key` preserves the historical per-cache-key behavior.
+   * Failure scope. `key` uses one breaker per cache key.
    * `shared` uses one breaker for all fetches using these options.
    */
   scope?: 'key' | 'shared'
@@ -594,8 +588,8 @@ export interface CacheRateLimitOptions {
   /** Custom bucket id used to group otherwise unrelated fetches. */
   bucketKey?: string
   /**
-   * Behavior when a bucket queue reaches its internal safety limit.
-   * Defaults to `reject` so overflow is explicit instead of bypassing limits.
+   * What to do when the queue of a bucket is full.
+   * Defaults to `reject`, so extra fetches fail instead of bypassing the limits.
    */
   queueOverflow?: 'reject' | 'bypass'
 }
@@ -610,13 +604,13 @@ export interface CacheWriteBehindOptions {
   maxQueueSize?: number
 }
 
-/** Admission controls for retained write ordering state. */
+/** Limits on the state kept to order writes. */
 export interface CacheWriteCoordinationOptions {
-  /** Maximum pending key-write units across all active writes. Defaults to 10 000. */
+  /** Maximum pending key writes across all operations. Defaults to 10,000. */
   maxPendingWrites?: number
-  /** Maximum distinct keys retained by write ordering state. Defaults to 10 000. */
+  /** Maximum distinct keys with pending writes. Defaults to 10,000. */
   maxActiveKeys?: number
-  /** Maximum queued write operations retained for one key. Defaults to 1 000. */
+  /** Maximum pending write operations for one key. Defaults to 1,000. */
   maxPendingWritesPerKey?: number
 }
 
@@ -730,10 +724,6 @@ export interface CacheEntryResult<T = unknown> {
   /** First layer that supplied the entry. */
   layer: string
 }
-
-// ---------------------------------------------------------------------------
-// Typed EventEmitter events
-// ---------------------------------------------------------------------------
 
 /** All events emitted by CacheStack and their payload shapes. */
 export interface CacheStackEvents {

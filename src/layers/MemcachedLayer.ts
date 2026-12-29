@@ -35,8 +35,8 @@ interface MemcachedLayerOptions {
 /**
  * Memcached-backed cache layer.
  *
- * Now supports pluggable serializers (default: JSON), StoredValueEnvelope
- * for stale-while-revalidate / stale-if-error semantics, and bulk reads.
+ * Values use JSON unless you pass another serializer. Supports
+ * stale-while-revalidate, stale-if-error, and bulk reads.
  *
  * Example usage with `memjs`:
  * ```ts
@@ -138,11 +138,9 @@ export class MemcachedLayer implements CacheLayer {
   }
 
   /**
-   * Always throws because Memcached has no safe prefix clear primitive.
+   * Always throws, because Memcached cannot clear keys by prefix.
    */
   async clear(): Promise<void> {
-    // Memcached does not support pattern-based deletion.
-    // Callers should use a key prefix and rotate it as a workaround.
     throw new Error(
       'MemcachedLayer.clear() is not supported. Use a key prefix and rotate it to effectively invalidate all keys.'
     )

@@ -138,7 +138,7 @@ class ImmediateWorkerCoordinator implements CacheSingleFlightCoordinator {
   }
 }
 
-// ioredis-mock's Lua bridge sees Buffers as JS objects rather than Redis byte
+// ioredis-mock’s Lua bridge sees Buffers as JS objects rather than Redis byte
 // strings. Its eviction fixtures store plain UTF-8, so adapt only the mock.
 function createEvictionTestRedis(beforeEval?: () => Promise<void>): Redis {
   const redis = createTestRedis()

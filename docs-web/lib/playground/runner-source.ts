@@ -26,8 +26,8 @@ export function createPlaygroundWorkerSource(): string {
   return `
 (() => {
 const blockedPlaygroundWorkerGlobals = ${JSON.stringify(blockedPlaygroundWorkerGlobals)};
-// Keep the token-bearing sender lexical: user code runs through Function(),
-// which can reach worker globals even when those globals are shadowed.
+// Keep the function that sends the token in this scope. User code runs through
+// Function() and can reach worker globals, even when they are shadowed.
 const originalPostMessage = self.postMessage.bind(self);
 
 function sendTrusted(messageToken, message) {

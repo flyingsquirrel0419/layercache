@@ -16,10 +16,9 @@ interface DiskLayerOptions {
   /** Serializer used to encode values before writing them to disk. */
   serializer?: CacheSerializer
   /**
-   * Maximum number of cache files to store on disk. When exceeded, the oldest
-   * entries (by file mtime) are evicted to keep the directory bounded.
-   * Defaults to 50 000. Set to `Infinity` to disable the limit (not recommended
-   * in production — unbounded growth will eventually exhaust disk space).
+   * Maximum number of cache files. Above it, the layer deletes the oldest files
+   * by modification time. Defaults to 50,000. `Infinity` removes the limit, so
+   * the cache can fill the disk.
    */
   maxFiles?: number
   /**
@@ -30,31 +29,29 @@ interface DiskLayerOptions {
   maxEntryBytes?: number | false
   /**
    * Maximum pending write operations allowed in the serialized write queue.
-   * Defaults to 10,000. Set to `false` to disable the guard.
+   * Defaults to 10,000. Set to `false` to disable the limit.
    */
   maxWriteQueueDepth?: number | false
   /**
-   * Encrypt cached data at rest using AES-256-GCM. Accepts a string or Buffer.
-   * The key material is hashed with SHA-256 to derive the actual cipher key.
-   * Encryption also provides authenticated integrity — a separate signingKey
-   * is unnecessary when encryption is enabled.
+   * Encrypt cache files with AES-256-GCM. Accepts a string or Buffer. The cipher
+   * key is its SHA-256 hash. Encryption also detects changes, so you do not need
+   * a `signingKey`.
    */
   encryptionKey?: string | Buffer
   /**
-   * Sign cached data at rest using HMAC-SHA256 for integrity verification.
-   * Accepts a string or Buffer. Ignored when `encryptionKey` is also provided
-   * (AES-GCM already provides integrity).
+   * Sign cache files with HMAC-SHA256, so changes are detected. Accepts a string
+   * or Buffer. Ignored when `encryptionKey` is also set.
    */
   signingKey?: string | Buffer
   /**
-   * Allow reading legacy plaintext entries while signing or encryption is
-   * configured. Intended only for controlled migrations.
+   * Allow reading plaintext entries when a key is set. Enable it only during a
+   * migration.
    */
   allowLegacyPlaintext?: boolean
 }
 
 interface DiskEntry {
-  /** Original cache key — stored so that keys() can return real key names. */
+  /** Original cache key. File names are hashes, so `keys()` reads it from here. */
   key: string
   value: unknown
   expiresAt: number | null
@@ -65,14 +62,11 @@ const DEFAULT_MAX_WRITE_QUEUE_DEPTH = 10_000
 
 /**
  * A file-system backed cache layer.
- * Each key is stored as a separate JSON file in `directory`.
- * Useful for persisting cache across process restarts without needing Redis.
+ * Each key is a separate file in `directory`, so the cache survives a restart
+ * without Redis.
  *
- * - `keys()` returns the original cache key strings (not hashes).
- * - `maxFiles` limits on-disk entries; when exceeded, oldest files are evicted.
- *
- * NOTE: DiskLayer is designed for low-to-medium traffic scenarios.
- * For high-throughput workloads, use MemoryLayer + RedisLayer.
+ * DiskLayer is for low to medium traffic. For more, use MemoryLayer and
+ * RedisLayer.
  */
 export class DiskLayer implements CacheLayer {
   readonly name: string
@@ -237,7 +231,7 @@ export class DiskLayer implements CacheLayer {
   }
 
   /**
-   * Removes all cache entry files from this layer's directory.
+   * Removes all cache entry files from this layer’s directory.
    */
   async clear(): Promise<void> {
     await this.enqueueWrite(async () => {
@@ -299,12 +293,12 @@ export class DiskLayer implements CacheLayer {
   }
 
   /**
-   * Reserved for interface compatibility; DiskLayer does not hold persistent handles.
+   * Does nothing. DiskLayer keeps no files open.
    */
   async dispose(): Promise<void> {}
 
   private keyToPath(key: string): string {
-    // Hash the key to produce a safe filename
+    // Hash the key to get a safe file name.
     const hash = createHash('sha256').update(key).digest('hex')
     return join(this.directory, `${hash}.lc`)
   }
@@ -492,7 +486,7 @@ export class DiskLayer implements CacheLayer {
     try {
       await fs.unlink(filePath)
     } catch {
-      // File already gone — not an error
+      // The file is usually already gone, so ignore the error.
     }
   }
 
@@ -529,7 +523,7 @@ export class DiskLayer implements CacheLayer {
       return
     }
 
-    // Collect mtime for each file and sort oldest-first
+    // Sort by modification time, oldest first.
     const withStats = await Promise.all(
       lcFiles.map(async (name) => {
         const filePath = join(this.directory, name)
