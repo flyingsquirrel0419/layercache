@@ -1482,7 +1482,7 @@ createOpenTelemetryPlugin(cache, tracer, { includeRawKeyAttributes: true })
 
 ### Stats HTTP handler
 
-Use your application's authorization callback (`authorizeStatsRequest` from your own `./auth` module). It must deny requests without valid admin authorization, including when authorization is unconfigured. Without a callback, the handler denies requests by default (403).
+The handler returns 403 for every request unless you pass an `authorize` callback.
 
 ```ts
 import { createCacheStatsHandler } from 'layercache'
@@ -1492,6 +1492,26 @@ import http from 'node:http'
 const statsHandler = createCacheStatsHandler(cache, { authorize: authorizeStatsRequest })
 http.createServer(statsHandler).listen(9090)
 ```
+
+Write the callback so that it also denies requests when the key is not configured:
+
+```ts
+// auth.ts
+import { timingSafeEqual } from 'node:crypto'
+import type { IncomingMessage } from 'node:http'
+
+export function authorizeStatsRequest(request: unknown) {
+  const apiKey = process.env.STATS_API_KEY
+  if (!apiKey) return false
+
+  const { headers } = request as IncomingMessage
+  const actual = Buffer.from(headers.authorization ?? '')
+  const expected = Buffer.from(`Bearer ${apiKey}`)
+  return actual.length === expected.length && timingSafeEqual(actual, expected)
+}
+```
+
+The callback can also return a promise. To return a status other than 403 for denied requests, set `unauthorizedStatusCode`.
 
 ---
 

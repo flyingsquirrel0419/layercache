@@ -427,7 +427,7 @@ Serve cache statistics as JSON over HTTP.
 
 ### Basic usage
 
-Use your application's authorization callback (`authorizeStatsRequest` from your own `./auth` module). It must deny requests without valid admin authorization, including when authorization is unconfigured. Without a callback, the handler denies requests by default (403).
+The handler returns 403 for every request unless you pass an `authorize` callback. [With authorization](#with-authorization) shows the `./auth` module.
 
 ```tsx
 import { CacheStack, MemoryLayer, createCacheStatsHandler } from 'layercache'
@@ -446,11 +446,29 @@ server.listen(9090)
 
 ### With authorization
 
-The callback returns a boolean or a promise of a boolean. A denied request returns 403 by default; set `unauthorizedStatusCode` if your application's authentication policy requires another denial status.
+Write the callback so that it also denies requests when the key is not configured:
+
+```ts
+// auth.ts
+import { timingSafeEqual } from 'node:crypto'
+import type { IncomingMessage } from 'node:http'
+
+export function authorizeStatsRequest(request: unknown) {
+  const apiKey = process.env.STATS_API_KEY
+  if (!apiKey) return false
+
+  const { headers } = request as IncomingMessage
+  const actual = Buffer.from(headers.authorization ?? '')
+  const expected = Buffer.from(`Bearer ${apiKey}`)
+  return actual.length === expected.length && timingSafeEqual(actual, expected)
+}
+```
+
+The callback can also return a promise. To return a status other than 403 for denied requests, set `unauthorizedStatusCode`.
 
 ### Public access
 
-The public-access option is deprecated. Keep authorization enabled when deploying the stats endpoint.
+`allowPublicAccess: true` turns authorization off. It is deprecated and will be removed in a future release.
 
 ### Response format
 

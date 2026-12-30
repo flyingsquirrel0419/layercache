@@ -229,7 +229,7 @@ console.log(stats.layers)   // [{ name, isLocal, degradedUntil }]
 
 ### HTTP stats endpoint
 
-Use your application's authorization callback (`authorizeStatsRequest` from your own `./auth` module). It must deny requests without valid admin authorization, including when authorization is unconfigured. Without a callback, the handler denies requests by default (403).
+The handler returns 403 for every request unless you pass an `authorize` callback. See [an example callback](./api.md#stats-http-handler).
 
 ```ts
 import { createCacheStatsHandler } from 'layercache'
