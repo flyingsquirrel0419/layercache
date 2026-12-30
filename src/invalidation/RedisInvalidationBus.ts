@@ -12,13 +12,12 @@ interface RedisInvalidationBusOptions {
   channel?: string
   /**
    * Shared secret used to sign and verify invalidation messages.
-   * When configured, unsigned or invalidly signed messages are rejected.
+   * With a secret, the bus rejects messages with a missing or wrong signature.
    */
   signingSecret?: string | Buffer
   /**
-   * Require a signing secret. When `true`, constructing the bus without a
-   * `signingSecret` throws instead of silently running an unsigned channel
-   * that any Redis publisher could forge messages on. Defaults to `false`.
+   * When `true`, the constructor throws if `signingSecret` is missing. Without a
+   * secret, any Redis publisher can forge messages. Defaults to `false`.
    */
   requireSignature?: boolean
   /** Optional logger for invalid payloads or subscriber errors. */
@@ -33,9 +32,9 @@ interface SignedInvalidationEnvelope {
 /**
  * Redis pub/sub invalidation bus.
  *
- * Supports multiple concurrent subscriptions — each `CacheStack` instance
- * can independently call `subscribe()` and receive its own unsubscribe handle.
- * The underlying Redis SUBSCRIBE is only issued once and shared across all handlers.
+ * Several `CacheStack` instances can share one bus. Each `subscribe()` call
+ * returns its own unsubscribe function, and all handlers share one Redis
+ * subscription.
  */
 export class RedisInvalidationBus implements InvalidationBus {
   private readonly channel: string
@@ -80,8 +79,7 @@ export class RedisInvalidationBus implements InvalidationBus {
    * Subscribes to invalidation messages and returns an unsubscribe function.
    */
   async subscribe(handler: (message: InvalidationMessage) => Promise<void> | void): Promise<() => Promise<void>> {
-    // Serialize concurrent subscribe() calls to prevent race conditions.
-    // Chain onto the existing promise so late callers wait for earlier ones.
+    // Run subscribe() calls one at a time. Each call waits for the previous one.
     const previousPromise = this.subscribePromise
     let resolveThis!: () => void
     this.subscribePromise = new Promise<void>((resolve) => {
@@ -93,7 +91,7 @@ export class RedisInvalidationBus implements InvalidationBus {
     }
 
     try {
-      // First subscriber — attach to Redis
+      // The first handler subscribes to Redis.
       if (this.handlers.size === 0) {
         const listener = (_channel: string, payload: string): void => {
           void this.dispatchToHandlers(payload)
@@ -111,7 +109,7 @@ export class RedisInvalidationBus implements InvalidationBus {
     return async () => {
       this.handlers.delete(handler)
 
-      // Last subscriber — detach from Redis
+      // Removing the last handler unsubscribes from Redis.
       if (this.handlers.size === 0 && this.sharedListener) {
         this.subscriber.off('message', this.sharedListener)
         this.sharedListener = undefined

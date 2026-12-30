@@ -34,7 +34,7 @@ export class MsgpackSerializer implements CacheSerializer {
    * Decodes MessagePack bytes and sanitizes the result before returning it.
    */
   deserialize<T>(payload: string | Buffer): T {
-    // latin1 preserves byte values 1:1 for binary msgpack payloads stored as strings
+    // latin1 keeps every byte of a payload that was stored as a string.
     const normalized = Buffer.isBuffer(payload) ? payload : Buffer.from(payload, 'latin1')
     if (normalized.byteLength > this.maxBytes) {
       throw new Error(`MsgpackSerializer: payload size ${normalized.byteLength} exceeds maxBytes ${this.maxBytes}.`)

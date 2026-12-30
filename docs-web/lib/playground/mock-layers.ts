@@ -56,7 +56,7 @@ function resolveOperationOptions(options: CacheOperationOptions = DEFAULT_TTL_MS
   };
 }
 
-// Simple in-memory cache layer mock
+// In-memory mock of a cache layer
 export class MockCacheLayer {
   private store = new Map<string, CacheEntry>();
   readonly name: string;
@@ -145,7 +145,7 @@ export class MockCacheLayer {
   }
 }
 
-// Mock CacheStack that simulates the real behavior
+// Mock of CacheStack
 export class MockCacheStack {
   private layers: MockCacheLayer[];
   private tags = new Map<string, Set<string>>(); // tag -> keys
@@ -180,7 +180,6 @@ export class MockCacheStack {
     const operation = resolveOperationOptions(options);
     const storageKey = this.qualifyKey(key);
 
-    // Try each layer
     for (const [index, layer] of this.layers.entries()) {
       const entry = await layer.getEntry(storageKey);
       if (entry) {
@@ -500,7 +499,7 @@ export class MockCacheStack {
   }
 }
 
-// Factory function to create a typical setup
+// Creates a stack with a typical set of layers
 export function createPlaygroundCache(optionsOrLog?: PlaygroundCacheOptions | ((message: string) => void)) {
   const options = typeof optionsOrLog === "function" ? { onLog: optionsOrLog } : optionsOrLog;
   const memory = new MockCacheLayer("Memory", 1);

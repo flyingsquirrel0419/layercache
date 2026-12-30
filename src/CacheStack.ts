@@ -148,15 +148,15 @@ export interface CacheStack {
   listeners<K extends keyof CacheStackEvents>(event: K): Array<(data: CacheStackEvents[K]) => void>
   /** Return the listener count for a typed CacheStack event. */
   listenerCount<K extends keyof CacheStackEvents>(event: K): number
-  /** Emit a typed CacheStack event. Mostly useful for custom integrations. */
+  /** Emit a typed CacheStack event, for example from a custom integration. */
   emit<K extends keyof CacheStackEvents>(event: K, data: CacheStackEvents[K]): boolean
 }
 
 /**
  * Multi-layer read-through cache coordinator.
  *
- * Layers are checked from fastest to slowest, partial hits are backfilled into
- * faster layers, and misses can be resolved by read-through fetchers.
+ * Reads check layers in order, fastest first. A hit in a slower layer fills the
+ * faster ones, and a miss can run a fetcher.
  */
 export class CacheStack extends EventEmitter {
   private readonly stampedeGuard: StampedeGuard
@@ -186,7 +186,7 @@ export class CacheStack extends EventEmitter {
   private disconnectPromise?: Promise<void>
 
   /**
-   * Creates a cache stack from ordered layers and optional global behavior settings.
+   * Creates a cache stack from ordered layers and optional global settings.
    */
   constructor(
     private readonly layers: CacheLayer[],
@@ -364,10 +364,8 @@ export class CacheStack extends EventEmitter {
   }
 
   /**
-   * Read-through cache get.
-   * Returns the cached value if present and fresh, or invokes `fetcher` on a miss
-   * and stores the result across all layers. Returns `undefined` if the key is not found
-   * and no `fetcher` is provided.
+   * Returns the cached value, or runs `fetcher` on a miss and stores the result
+   * in all layers. Returns `undefined` on a miss without a `fetcher`.
    */
   async get<T>(key: string, fetcher?: CacheFetcher<T>, options?: CacheGetOptions): Promise<T | undefined> {
     return this.observeOperation('layercache.get', { 'layercache.key': String(key ?? '') }, async () => {
@@ -379,15 +377,14 @@ export class CacheStack extends EventEmitter {
   }
 
   /**
-   * Alias for `get(key, fetcher, options)` — explicit get-or-set pattern.
-   * Fetches and caches the value if not already present.
+   * Alias for `get(key, fetcher, options)`.
    */
   async getOrSet<T>(key: string, fetcher: CacheFetcher<T>, options?: CacheGetOptions): Promise<T | undefined> {
     return this.get(key, fetcher, options)
   }
 
   /**
-   * Returns a discriminated cache entry, or `null` on miss.
+   * Returns a cache entry with its `kind` and state, or `null` on miss.
    * Unlike `get()`, this distinguishes a stored `null` value from an absent key.
    */
   async getEntry<T>(key: string): Promise<CacheEntryResult<T> | null> {
@@ -458,8 +455,7 @@ export class CacheStack extends EventEmitter {
 
   /**
    * Like `get()`, but throws `CacheMissError` instead of returning `undefined`.
-   * Useful when the value is expected to exist or the fetcher is expected to
-   * return non-null.
+   * A cached `null` does not throw.
    */
   async getOrThrow<T>(key: string, fetcher?: CacheFetcher<T>, options?: CacheGetOptions): Promise<T> {
     const value = await this.get(key, fetcher, options)
@@ -488,7 +484,7 @@ export class CacheStack extends EventEmitter {
           }
         } catch {
           await this.reportRecoverableLayerFailure(layer, 'has', new Error(`has() failed for layer "${layer.name}"`))
-          // fall through to next layer
+          // Try the next layer.
         }
       } else {
         try {
@@ -498,7 +494,7 @@ export class CacheStack extends EventEmitter {
           }
         } catch (error) {
           await this.reportRecoverableLayerFailure(layer, 'has', error)
-          // fall through
+          // Try the next layer.
         }
       }
     }
@@ -506,8 +502,8 @@ export class CacheStack extends EventEmitter {
   }
 
   /**
-   * Returns the remaining TTL in milliseconds for the key in the fastest layer
-   * that has it, or null if the key is not found / has no TTL.
+   * Returns the remaining TTL in milliseconds from the first layer that reports
+   * one, or null if no layer does.
    */
   async ttl(key: string): Promise<number | null> {
     const normalizedKey = this.qualifyKey(validateCacheKey(key))
@@ -524,7 +520,7 @@ export class CacheStack extends EventEmitter {
             return remaining
           }
         } catch {
-          // fall through
+          // Try the next layer.
         }
       }
     }
@@ -571,7 +567,7 @@ export class CacheStack extends EventEmitter {
   }
 
   /**
-   * Deletes multiple keys at once. More efficient than calling `delete()` in a loop.
+   * Deletes multiple keys in one operation.
    */
   async mdelete(keys: string[]): Promise<void> {
     if (keys.length === 0) {
@@ -659,8 +655,8 @@ export class CacheStack extends EventEmitter {
   }
 
   /**
-   * Reads many keys concurrently. Simple reads use layer-level bulk fast paths;
-   * entries with fetchers or options fall back to per-entry read-through logic.
+   * Reads many keys at once, with the bulk read method of each layer when it has
+   * one. If any entry has a fetcher or options, each entry is read separately.
    */
   async mget<T>(entries: CacheMGetEntry<T>[]): Promise<Array<T | undefined>> {
     return this.observeOperation('layercache.mget', undefined, async () => {
@@ -809,8 +805,8 @@ export class CacheStack extends EventEmitter {
   }
 
   /**
-   * Writes many entries concurrently using each layer's bulk write fast path
-   * when available.
+   * Writes many entries at once, with the bulk write method of each layer when
+   * it has one.
    */
   async mset<T>(entries: CacheMSetEntry<T>[]): Promise<void> {
     await this.observeOperation('layercache.mset', undefined, async () => {
@@ -826,8 +822,8 @@ export class CacheStack extends EventEmitter {
   }
 
   /**
-   * Pre-populates cache entries by running their fetchers with bounded
-   * concurrency. Higher-priority entries run first.
+   * Fills the cache by running the fetcher of each entry, up to `concurrency` at
+   * a time. Higher-priority entries run first.
    */
   async warm(entries: CacheWarmEntry[], options: CacheWarmOptions = {}): Promise<void> {
     this.assertActive('warm')
@@ -882,8 +878,8 @@ export class CacheStack extends EventEmitter {
   }
 
   /**
-   * Creates a `CacheNamespace` that automatically prefixes all keys with
-   * `prefix:`. Useful for multi-tenant or module-level isolation.
+   * Creates a `CacheNamespace` that prefixes all keys with `prefix:`, for example
+   * to separate tenants.
    */
   namespace(prefix: string): CacheNamespace {
     validateNamespaceKey(prefix)
@@ -905,8 +901,8 @@ export class CacheStack extends EventEmitter {
   }
 
   /**
-   * Marks every key associated with `tag` as expired while preserving stale
-   * windows for stale serving.
+   * Marks every key associated with `tag` as expired. Stale values can still be
+   * served inside their stale windows.
    */
   async expireByTag(tag: string): Promise<void> {
     await this.observeOperation('layercache.expire_by_tag', undefined, async () => {
@@ -942,8 +938,8 @@ export class CacheStack extends EventEmitter {
   }
 
   /**
-   * Marks keys associated with any or all of the provided tags as expired while
-   * preserving stale windows for stale serving.
+   * Marks keys associated with any or all of the provided tags as expired. Stale
+   * values can still be served inside their stale windows.
    */
   async expireByTags(tags: string[], mode: 'any' | 'all' = 'any'): Promise<void> {
     await this.observeOperation('layercache.expire_by_tags', undefined, async () => {
@@ -981,8 +977,8 @@ export class CacheStack extends EventEmitter {
   }
 
   /**
-   * Marks keys matching a wildcard pattern as expired while preserving stale
-   * windows for stale serving.
+   * Marks keys matching a wildcard pattern as expired. Stale values can still be
+   * served inside their stale windows.
    */
   async expireByPattern(pattern: string): Promise<void> {
     await this.observeOperation('layercache.expire_by_pattern', undefined, async () => {
@@ -1011,8 +1007,8 @@ export class CacheStack extends EventEmitter {
   }
 
   /**
-   * Marks keys that start with the provided prefix as expired while preserving
-   * stale windows for stale serving.
+   * Marks keys that start with the provided prefix as expired. Stale values can
+   * still be served inside their stale windows.
    */
   async expireByPrefix(prefix: string): Promise<void> {
     await this.observeOperation('layercache.expire_by_prefix', undefined, async () => {
@@ -1032,8 +1028,8 @@ export class CacheStack extends EventEmitter {
   }
 
   /**
-   * Runs an operation while collecting only the metrics emitted by its async context.
-   * Used by namespaces so metrics tracking does not serialize the operation itself.
+   * Runs an operation and collects only the metrics from its async context.
+   * Namespaces use it to track metrics without running operations one at a time.
    */
   async captureMetrics<T>(operation: () => Promise<T>): Promise<{ result: T; metrics: CacheMetricsSnapshot }> {
     return this.metricsCollector.capture(operation)
@@ -1069,7 +1065,7 @@ export class CacheStack extends EventEmitter {
   }
 
   /**
-   * Runs each layer's `ping()` hook when available and returns per-layer health
+   * Runs each layer’s `ping()` hook when available and returns per-layer health
    * and latency information.
    */
   async healthCheck(): Promise<CacheHealthCheckResult[]> {
@@ -1098,9 +1094,9 @@ export class CacheStack extends EventEmitter {
   }
 
   /**
-   * Rotates the active generation prefix used for all future cache keys.
-   * Previous-generation keys remain in the underlying layers until they expire,
-   * unless `generationCleanup` is enabled to prune them in the background.
+   * Changes the generation prefix for all future cache keys. Keys from older
+   * generations stay in the layers until they expire, unless `generationCleanup`
+   * removes them in the background.
    */
   bumpGeneration(nextGeneration?: number): number {
     const current = this.currentGeneration ?? 0
@@ -1159,7 +1155,7 @@ export class CacheStack extends EventEmitter {
 
       foundInLayers.push(layer.name)
 
-      // Take TTL info from the first (fastest) layer that has it
+      // Take the TTLs from the first layer that has them.
       if (foundInLayers.length === 1 && resolved.envelope) {
         const now = Date.now()
         freshTtlMs =
@@ -1182,7 +1178,7 @@ export class CacheStack extends EventEmitter {
   }
 
   /**
-   * Exports cache entries from configured layers for process-local snapshots.
+   * Exports the cache entries of all layers.
    */
   async exportState(): Promise<CacheSnapshotEntry[]> {
     await this.awaitStartup('exportState')
@@ -1287,8 +1283,8 @@ export class CacheStack extends EventEmitter {
       }
     )
     if (forgivingLayer && this.shouldSkipLayer(forgivingLayer) && !this.atomicRedisWrites) {
-      // A concurrent failure may put Redis into cooldown after the write succeeded.
-      // Do not leave our acknowledged payload without its memberships.
+      // Another request can put Redis into cooldown after our write succeeded.
+      // Remove the value, because its tags cannot be recorded now.
       if (committed && acknowledged) await this.cleanupFailedOriginStore(forgivingLayer, key, writeId)
       return false
     }
@@ -1306,7 +1302,7 @@ export class CacheStack extends EventEmitter {
         }
       } catch (error) {
         if (!forgivingLayer) throw error
-        // An index failure must not fail the origin result or evict a newer write.
+        // The caller still gets the fetched value, and cleanup skips newer writes.
         await this.cleanupFailedOriginStore(forgivingLayer, key, writeId)
         await this.handleLayerFailure(forgivingLayer, 'origin-index-store', error)
         return false
@@ -1714,7 +1710,7 @@ export class CacheStack extends EventEmitter {
   }
 
   private shouldWriteBehind(layer: CacheLayer): boolean {
-    // The caller’s live options must not invalidate the pruning contract.
+    // Pruning needs write-through, even if the caller changes the options later.
     return !this.authoritativeRedisPruning && this.options.writeStrategy === 'write-behind' && !layer.isLocal
   }
 
@@ -1727,8 +1723,8 @@ export class CacheStack extends EventEmitter {
   }
 
   private async runWriteBehindBatch(batch: Array<() => Promise<void>>): Promise<void> {
-    // Queue order is part of the stale-write fence: an older operation may
-    // perform compensating cleanup, so it must settle before a newer write.
+    // Run in queue order. An older operation can delete its own stale write, so
+    // it must finish before a newer write starts.
     const failures: unknown[] = []
     for (const operation of batch) {
       try {

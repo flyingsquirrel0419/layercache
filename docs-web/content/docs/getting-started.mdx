@@ -1,5 +1,5 @@
 ---
-title: "Getting Started"
+title: "Getting started"
 description: "Install and configure your first multi-layer cache stack"
 ---
 
@@ -9,7 +9,7 @@ import { PackageManagerTabs } from "@rspress/core/theme-original";
 
 <PackageManagerTabs command="install layercache@latest" />
 
-## Basic Setup
+## Basic setup
 
 The simplest cache stack uses a single memory layer:
 
@@ -21,9 +21,9 @@ const cache = new CacheStack([
 ])
 ```
 
-### Reading Through the Cache
+### Reading through the cache
 
-Use the read-through pattern to fetch data with automatic caching:
+Pass a fetcher to `get()`. On a miss, Layercache runs it and caches the result:
 
 ```ts
 const user = await cache.get('user:123', () =>
@@ -34,9 +34,9 @@ const user = await cache.get('user:123', () =>
 // On subsequent calls: serves from memory, no fetcher execution
 ```
 
-## Multi-Layer Setup
+## Multi-layer setup
 
-For production, add Redis for cross-process sharing:
+Add Redis to share cached values between processes:
 
 ```ts
 import { CacheStack, MemoryLayer, RedisLayer } from 'layercache'
@@ -48,20 +48,20 @@ const cache = new CacheStack([
 ])
 ```
 
-Use `rediss://` Redis URLs for production CLI operations and hosted Redis endpoints. The CLI rejects plaintext `redis://` URLs under `NODE_ENV=production` unless you explicitly pass `--allow-plaintext`.
+Use `rediss://` URLs for hosted Redis and for the CLI in production. With `NODE_ENV=production`, the CLI rejects plaintext `redis://` URLs unless you pass `--allow-plaintext`.
 
-### How Layered Reads Work
+### How layered reads work
 
 When you call `cache.get()`:
 
-1. **L1 Memory** is checked first (~0.01ms)
-2. If missing, **L2 Redis** is checked (~0.5ms)
-3. If also missing, your **fetcher** runs (~20ms+)
-4. On any partial hit, upper layers are **backfilled** automatically
+1. Layercache checks L1 memory first (~0.01ms).
+2. On a miss, it checks L2 Redis (~0.5ms).
+3. If Redis also misses, it runs your fetcher (~20ms+).
+4. When a lower layer has the value, Layercache copies it to the layers above.
 
-## Three-Layer Setup with Disk Persistence
+## Three-layer setup with disk persistence
 
-Add disk persistence for fault tolerance:
+Add a disk layer to keep cached values across restarts:
 
 ```ts
 import { CacheStack, MemoryLayer, RedisLayer, DiskLayer } from 'layercache'
@@ -80,7 +80,7 @@ const cache = new CacheStack([
 ])
 ```
 
-## Key Configuration Options
+## Key configuration options
 
 ### MemoryLayer
 
@@ -111,11 +111,11 @@ new DiskLayer({
 })
 ```
 
-## Common Patterns
+## Common patterns
 
-### Function Wrapping
+### Function wrapping
 
-Transparently cache any function with `wrap()`:
+Cache the results of any async function with `wrap()`:
 
 ```ts
 const cachedFetch = cache.wrap('users', async (id: string) => {
@@ -128,7 +128,7 @@ const user = await cachedFetch('123')
 
 ### Namespacing
 
-Create scoped cache views with prefixes:
+Create a view of the cache that prefixes every key:
 
 ```ts
 const userCache = cache.namespace('user')
@@ -139,9 +139,9 @@ await productCache.set('456', data)
 // Stored as "user:123" and "product:456"
 ```
 
-### Bulk Operations
+### Bulk operations
 
-Set and get multiple keys efficiently:
+Set and get several keys in one call:
 
 ```ts
 await cache.setMany([
@@ -154,8 +154,8 @@ const users = await cache.getMany(['user:1', 'user:2'], (keys) =>
 )
 ```
 
-## Next Steps
+## Next steps
 
-- **[Tutorial](./tutorial)** — Learn stampede prevention, tag invalidation, and more
-- **[API Reference](./api)** — Complete method documentation
-- **[Integrations](./integrations)** — Use with Express, Fastify, NestJS, and more
+- [Tutorial](./tutorial): stampede prevention, tag invalidation, stale serving, and snapshots
+- [API reference](./api): every method and option
+- [Integrations](./integrations): Express, Fastify, Hono, NestJS, tRPC, GraphQL, and OpenTelemetry

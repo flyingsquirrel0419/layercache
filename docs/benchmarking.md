@@ -1,12 +1,12 @@
-# Benchmarking Guide
+# Benchmarking guide
 
-How to reproduce the real Redis-backed benchmark suite shipped with this repository.
+How to run the benchmark suite in this repository against a real Redis server.
 
 > [Back to README](../README.md)
 
 ---
 
-## Quick Start
+## Quick start
 
 Run the included benchmarks:
 
@@ -22,52 +22,52 @@ npm run bench:http
 npm run bench:multi-process-fanout
 ```
 
-The suite starts a dedicated Docker Redis container named `layercache-bench-redis` on port `6390`. The workload fixture defaults to `/root/cache-test/data/users.json`, then falls back to `LAYERCACHE_BENCH_FIXTURE_PATH`, then `./data/users.json`. Cache TTLs are specified in milliseconds, matching the public API.
+The suite starts a dedicated Docker Redis container named `layercache-bench-redis` on port `6390`. The workload fixture defaults to `/root/cache-test/data/users.json`, then falls back to `LAYERCACHE_BENCH_FIXTURE_PATH`, then `./data/users.json`. Cache TTLs are in milliseconds, as in the public API.
 
 ---
 
-## Included Benchmarks
+## Included benchmarks
 
-### Direct Cache Benchmark (`npm run bench:direct`)
+### Direct cache benchmark (`npm run bench:direct`)
 
-Measures direct cache behavior against a real workload with file I/O plus CPU hashing:
+Calls the cache directly. The origin reads a file and hashes it:
 
 | Scenario | What it measures |
 |---|---|
 | `cold-miss` | Origin fetch plus cache fill |
 | `warm-hit` | Memory and layered hot-hit latency |
-| `stampede` | Concurrent cold-key collapse and fetch count |
+| `stampede` | How many fetches run for concurrent requests to a cold key |
 
-### HTTP Benchmark (`npm run bench:http`)
+### HTTP benchmark (`npm run bench:http`)
 
 Runs `autocannon` against a local HTTP server exposing `/nocache`, `/memory`, and `/layered`.
 
-### Edge Benchmark (`npm run bench:edge`)
+### Edge benchmark (`npm run bench:edge`)
 
-Covers production edge cases that do not show up in a simple latency chart:
+Covers cases that a latency chart does not show:
 
 | Scenario | What it measures |
 |---|---|
-| TTL expiry stampede | Post-expiry collapse under burst traffic |
+| TTL expiry stampede | How many fetches run when a key expires during a burst |
 | Payload variation | 1KB vs 1MB warm-hit latency |
 | Redis outage | strict vs graceful degradation behavior |
 | Multi-instance invalidation | Redis pub/sub invalidation propagation |
 | Distributed single-flight | cross-instance fetch collapse |
 
-### Slow Redis Benchmark (`npm run bench:slow-redis`)
+### Slow Redis benchmark (`npm run bench:slow-redis`)
 
-Combines two reports:
+Runs two reports:
 
 | Scenario | What it measures |
 |---|---|
 | `slow-redis-latency` | 0ms, 100ms, and 500ms induced Redis RTT with `commandTimeoutMs` enabled |
 | `memory-pressure` | L1 eviction churn, revisit latency, GC, and event-loop lag |
 
-### Queue Amplification (`npm run bench:queue-amplification`)
+### Queue amplification (`npm run bench:queue-amplification`)
 
 Measures how L2-hit latency scales under concurrent demand when Redis latency is injected through a proxy.
 
-### Multi-Process Fan-Out (`npm run bench:multi-process-fanout`)
+### Multi-process fan-out (`npm run bench:multi-process-fanout`)
 
 Runs multiple Node worker processes against one Redis instance to validate:
 
@@ -85,11 +85,11 @@ Runs multiple Node worker processes against one Redis instance to validate:
 - Redis image `redis:7-alpine`
 - Fixture file at `/root/cache-test/data/users.json`, `LAYERCACHE_BENCH_FIXTURE_PATH`, or `./data/users.json`
 
-The benchmark utilities automatically prefer `/root/cache-test/data/users.json` so results stay aligned with the external benchmark workspace the reports were generated from.
+The benchmarks try `/root/cache-test/data/users.json` first, because the published reports used that file.
 
 ---
 
-## Latest Verified Baseline
+## Latest verified baseline
 
 Measured on 2026-07-16 from the `4.0.0` main branch after running each benchmark scenario listed in the quick start:
 
@@ -148,13 +148,13 @@ Queue-amplification wall-clock results stayed close to the injected Redis delay 
 
 The memory-pressure scenario inserted 180 unique 256KB payloads into a 25-entry L1. It retained 25 entries, revisited evicted keys from Redis at 0.704ms average / 0.745ms p95 with zero origin fetches, and recorded a 13.132ms maximum event-loop delay.
 
-These numbers are a reproducible baseline from one host, not a performance guarantee. Run the suite on deployment-like hardware and keep the raw JSON output when comparing releases.
+These numbers come from one host and do not guarantee performance on yours. Run the suite on hardware like your own, and keep the raw JSON output when you compare releases.
 
 ---
 
-## Compression Guidance
+## Compression guidance
 
-`RedisLayer` compression is intentionally opt-in, but large payload benchmarks show it matters for multi-hundred-KB and MB-sized values. For large cached documents or API payloads, start with:
+`RedisLayer` compression is opt-in. In the benchmarks it helped with values of several hundred KB and more. For large documents or API responses, start with:
 
 ```ts
 new RedisLayer({
@@ -167,16 +167,16 @@ new RedisLayer({
 
 ---
 
-## Reporting Format
+## Reporting format
 
 When sharing benchmark results, include:
 
-- **Environment**: Node.js version, Redis version, OS, CPU, memory, Docker version
-- **Layer configuration**: Layers, TTLs, max sizes, compression settings
-- **Metrics**: Average latency, p50, p95, p99
-- **Concurrency**: Number of concurrent requests
-- **Fetcher execution count**: Especially for stampede and multi-process tests
-- **Sample size**: Number of iterations
+- **Environment.** Node.js version, Redis version, OS, CPU, memory, Docker version.
+- **Layer configuration.** Layers, TTLs, max sizes, compression settings.
+- **Metrics.** Average latency, p50, p95, p99.
+- **Concurrency.** Number of concurrent requests.
+- **Fetcher execution count.** Especially for stampede and multi-process tests.
+- **Sample size.** Number of iterations.
 
 Example:
 
@@ -196,10 +196,10 @@ Concurrency: 50 parallel requests
 
 ## Tips
 
-- **Warm up** the JIT before measuring: run a few hundred iterations as a warm-up phase before recording.
-- **Isolate Redis**: Use a dedicated Redis instance for benchmarks, not your development server.
-- **Test realistic payloads**: Use JSON objects similar in size and shape to your actual data.
-- **Test under load**: Single-request latency is less interesting than behavior under concurrent load.
-- **Use command timeouts**: Slow Redis only degrades gracefully if slow commands are surfaced as errors. Set `commandTimeoutMs` on `RedisLayer` and `RedisSingleFlightCoordinator` when benchmarking degradation behavior.
+- **Warm up the JIT.** Run a few hundred iterations before you record.
+- **Isolate Redis.** Use a dedicated Redis instance for benchmarks, not your development server.
+- **Test realistic payloads.** Use JSON objects similar in size and shape to your actual data.
+- **Test under load.** Single-request latency does not show how the cache behaves with many concurrent requests.
+- **Use command timeouts.** Graceful degradation starts only when a slow command fails. Set `commandTimeoutMs` on `RedisLayer` and `RedisSingleFlightCoordinator` when benchmarking degradation behavior.
 
 > [Back to README](../README.md)

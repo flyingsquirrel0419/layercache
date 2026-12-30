@@ -15,6 +15,7 @@ export function CodeEditor({ value, onChange, className }: CodeEditorProps) {
 
   return (
     <textarea
+      aria-label="Code"
       value={value}
       onChange={(event) => onChange(event.target.value)}
       spellCheck={false}

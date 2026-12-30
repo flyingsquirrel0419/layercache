@@ -60,7 +60,7 @@ export function PlaygroundClient() {
 
     stopRunner();
 
-    // Main-thread kill timer — still fires when the worker thread is stuck in a sync loop.
+    // Main-thread kill timer. It still fires when the worker thread is stuck in a sync loop.
     const runner = runPlaygroundInSandbox({
       code,
       onMessage: (event) => {
@@ -93,7 +93,7 @@ export function PlaygroundClient() {
 
         setLogs((prev) => [
           ...prev,
-          { type: "error" as const, message: "Execution timed out (30s limit) — worker terminated", timestamp: Date.now() },
+          { type: "error" as const, message: "Execution timed out after 30 s and was stopped", timestamp: Date.now() },
         ]);
         stopRunner(runner);
         setIsRunning(false);
@@ -118,51 +118,32 @@ export function PlaygroundClient() {
   }, []);
 
   const hasError = logs.some((entry) => entry.type === "error");
-  const hasResult = !isRunning && logs.length > 0 && !hasError;
   const activePresetIndex = Math.max(
     0,
     presets.findIndex((preset) => preset.id === activePreset)
   );
-
-  const statusLabel = isRunning
-    ? "Running"
-    : hasError
-    ? "Failed"
-    : hasResult
-    ? "Done"
-    : "Idle";
-
-  const statusType = isRunning
-    ? "info"
-    : hasError
-    ? "danger"
-    : hasResult
-    ? "tip"
-    : "warning";
 
   const renderWorkspace = () => (
     <section className={styles.workspace}>
       <div className={styles.workspaceLayout}>
         <div className={styles.panel}>
           <div className={styles.panelHeader}>
-            <div>
-              <p className={styles.panelTitle}>Editor</p>
-              <p className={styles.panelSub}>Edit a preset, then run it in the sandboxed worker playground.</p>
-            </div>
+            <p className={styles.panelTitle}>Editor</p>
             <div className={styles.toolbarActions}>
+              {hasError && !isRunning && (
+                <Badge type="danger" outline>
+                  Failed
+                </Badge>
+              )}
               <button
+                type="button"
                 onClick={handleRun}
                 disabled={isRunning}
-                className={`${styles.runButton} ${
-                  isRunning ? styles.runButtonLoading : ""
-                }`}
+                className={styles.runButton}
               >
                 <PlayIcon width={16} height={16} />
-                Run
+                {isRunning ? "Running" : "Run"}
               </button>
-              <Badge type={statusType} outline>
-                {statusLabel}
-              </Badge>
             </div>
           </div>
           <div className={styles.panelBody}>
@@ -175,21 +156,13 @@ export function PlaygroundClient() {
         </div>
 
         <div className={styles.panel}>
-          <div className={styles.panelHeader}>
-            <div>
-              <p className={styles.panelTitle}>Output</p>
-              <p className={styles.panelSub}>Execution logs and layer state.</p>
-            </div>
-          </div>
-          <div className={styles.panelBody}>
-            <ResultPanel
-              logs={logs}
-              layerInfo={layerInfo}
-              isRunning={isRunning}
-              activeTab={activeTab}
-              onTabChange={setActiveTab}
-            />
-          </div>
+          <ResultPanel
+            logs={logs}
+            layerInfo={layerInfo}
+            isRunning={isRunning}
+            activeTab={activeTab}
+            onTabChange={setActiveTab}
+          />
         </div>
       </div>
     </section>

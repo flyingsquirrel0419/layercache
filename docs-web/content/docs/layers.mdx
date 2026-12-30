@@ -1,33 +1,32 @@
 ---
-title: "Cache Layers"
-description: "Deep dive into cache layer implementations and configuration"
+title: "Cache layers"
+description: "Configure the built-in cache layers or write your own"
 ---
 
-# Cache Layers
+# Cache layers
 
-layercache provides several built-in cache layer implementations, each optimized for different use cases. You can also create custom layers by implementing the `CacheLayer` interface.
+layercache has layers for memory, Redis, disk, and Memcached. To use another backend, implement the `CacheLayer` interface.
 
-## Table of Contents
+## Table of contents
 
 - [MemoryLayer](#memorylayer)
 - [RedisLayer](#redislayer)
 - [DiskLayer](#disklayer)
 - [MemcachedLayer](#memcachedlayer)
-- [Custom Layers](#custom-layers)
+- [Custom layers](#custom-layers)
 
 ---
 
 ## MemoryLayer
 
-In-process cache with configurable eviction policies. Perfect for L1 caching with sub-microsecond latency.
+Stores values in the Node.js process and evicts them by a policy you choose. Use it as L1.
 
 ### Features
 
-- **Eviction policies**: LRU (default), LFU, or FIFO
-- **Max size enforcement**: Automatically evicts when limit reached
-- **TTL support**: Per-entry expiration with optional cleanup interval
-- **Snapshot support**: Export/import state for persistence
-- **Zero dependencies**: Pure in-memory storage
+- Evicts by LRU (default), LFU, or FIFO when it reaches its maximum size
+- Expires each entry by its own TTL, with an optional cleanup interval
+- Exports and imports its state for snapshots
+- Needs no external service
 
 ### Configuration
 
@@ -46,11 +45,11 @@ const memoryLayer = new MemoryLayer({
 })
 ```
 
-### Eviction Policies
+### Eviction policies
 
-#### LRU (Least Recently Used) - Default
+#### LRU (least recently used) {#lru-least-recently-used---default}
 
-Evicts entries that haven't been accessed for the longest time. Best for general-purpose caching.
+The default. Evicts the entries that have gone unread the longest. It suits most workloads.
 
 ```ts
 new MemoryLayer({
@@ -59,9 +58,9 @@ new MemoryLayer({
 })
 ```
 
-#### LFU (Least Frequently Used)
+#### LFU (least frequently used)
 
-Evicts entries with the lowest access count. Best for workloads with hot spots.
+Evicts the entries with the fewest reads. Use it when a few keys get most of the traffic.
 
 ```ts
 new MemoryLayer({
@@ -70,9 +69,9 @@ new MemoryLayer({
 })
 ```
 
-#### FIFO (First In, First Out)
+#### FIFO (first in, first out)
 
-Evicts the oldest entries regardless of access pattern. Best for time-series data.
+Evicts the oldest entries, however often they are read. Use it for time-series data.
 
 ```ts
 new MemoryLayer({
@@ -81,7 +80,7 @@ new MemoryLayer({
 })
 ```
 
-### State Persistence
+### State persistence
 
 ```ts
 // Export current state
@@ -92,9 +91,9 @@ const snapshot = memoryLayer.exportState()
 memoryLayer.importState(snapshot)
 ```
 
-### Cleanup Interval
+### Cleanup interval
 
-MemoryLayer periodically scans for expired entries to free memory.
+MemoryLayer can scan for expired entries at an interval to free memory.
 
 ```ts
 new MemoryLayer({
@@ -103,22 +102,21 @@ new MemoryLayer({
 })
 ```
 
-Set to `0` or omit to disable periodic cleanup (entries still expire on access).
+Set it to `0` or omit it to turn the scan off. Entries still expire when you read them.
 
 ---
 
 ## RedisLayer
 
-Distributed caching layer backed by Redis with compression, serialization, and pipeline optimizations.
+Stores values in Redis, so every instance can share them.
 
 ### Features
 
-- **Shared state**: Multiple processes/servers share the same cache
-- **Compression**: gzip or brotli compression with configurable threshold
-- **Serializer chain**: Try multiple deserializers for smooth migrations
-- **Pipeline batch ops**: Fast multi-key reads/writes
-- **Scan-based operations**: Efficient keys/clear without blocking
-- **Prefix support**: Isolate different applications in the same Redis instance
+- Compresses values above a size threshold with gzip or brotli
+- Tries several deserializers in order, which helps when you change formats
+- Reads and writes multiple keys through Redis pipelines
+- Lists and clears keys with `SCAN`, which does not block Redis
+- Prefixes keys, so several applications can share one Redis instance
 
 ### Configuration
 
@@ -143,7 +141,7 @@ const redisLayer = new RedisLayer({
 
 ### Compression
 
-Reduce Redis memory usage for large values:
+Use less Redis memory for large values:
 
 ```ts
 // Gzip compression (faster, moderate compression)
@@ -161,9 +159,9 @@ new RedisLayer({
 })
 ```
 
-### Serialization Chain
+### Serialization chain
 
-Support smooth data format migrations by trying multiple deserializers:
+To change the data format, list the new serializer first and the old one after it:
 
 ```ts
 import { JsonSerializer, MsgpackSerializer } from 'layercache'
@@ -181,9 +179,9 @@ new RedisLayer({
 // Successful reads auto-migrate to primary format
 ```
 
-### Key Prefixing
+### Key prefixing
 
-Isolate different applications or environments:
+Give each application or environment its own prefix:
 
 ```ts
 const productionCache = new RedisLayer({
@@ -197,9 +195,9 @@ const stagingCache = new RedisLayer({
 })
 ```
 
-### Clear Behavior
+### Clear behavior
 
-`clear()` requires a prefix by default to prevent accidental data loss:
+`clear()` needs a prefix by default, so you cannot wipe the whole database by accident:
 
 ```ts
 const layer = new RedisLayer({
@@ -219,9 +217,9 @@ const unsafeLayer = new RedisLayer({
 await unsafeLayer.clear()  // DELETES EVERYTHING IN REDIS
 ```
 
-### Pipeline Operations
+### Pipeline operations
 
-RedisLayer uses ioredis pipelines for efficient bulk operations:
+RedisLayer sends bulk operations through ioredis pipelines:
 
 ```ts
 // getMany() uses pipeline()
@@ -241,16 +239,16 @@ await redisLayer.deleteMany(['key1', 'key2', 'key3'])
 
 ## DiskLayer
 
-Persistent file-based cache with atomic writes and LRU eviction. Perfect for caching across restarts without Redis.
+Stores each entry as a file. Use it to keep cached values across restarts without Redis.
 
 ### Features
 
-- **Persistent storage**: Survives process restarts
-- **Atomic writes**: Uses temp file + rename for crash safety
-- **SHA-256 hashed filenames**: Safe for any cache key
-- **Max files enforcement**: LRU eviction when limit exceeded
-- **Size limits**: Configurable max entry size
-- **Concurrent operations**: Safe for multi-process access
+- Keeps entries after the process restarts
+- Writes to a temp file and renames it, so a crash cannot leave a half-written entry
+- Hashes keys with SHA-256 for filenames, so any key is a valid file name
+- Evicts files when it passes the file limit
+- Limits the size of an entry
+- Is safe when several processes use the same directory
 
 ### Configuration
 
@@ -272,9 +270,9 @@ const diskLayer = new DiskLayer({
 })
 ```
 
-### At-Rest Protection
+### At-rest protection
 
-DiskLayer supports optional at-rest protection for cached data using AES-256-GCM encryption or HMAC-SHA256 signing:
+DiskLayer can encrypt files with AES-256-GCM or sign them with HMAC-SHA256:
 
 ```ts
 // Full encryption (recommended)
@@ -289,7 +287,7 @@ new DiskLayer({
   signingKey: process.env.CACHE_SIGNING_KEY  // HMAC-SHA256
 })
 
-// Both — signingKey is ignored when encryptionKey is provided
+// Both: signingKey is ignored when encryptionKey is provided
 // (encryption already provides authenticated integrity)
 new DiskLayer({
   directory: './cache',
@@ -298,7 +296,7 @@ new DiskLayer({
 })
 ```
 
-When protection is configured, plaintext legacy entries are rejected by default. Use `allowLegacyPlaintext: true` only during a controlled migration window:
+With either one set, DiskLayer rejects older unprotected entries. Use `allowLegacyPlaintext: true` only while you migrate them:
 
 ```ts
 new DiskLayer({
@@ -308,9 +306,9 @@ new DiskLayer({
 })
 ```
 
-### File Storage
+### File storage
 
-Each cache entry is stored as a separate file:
+DiskLayer stores each entry in its own file:
 
 ```ts
 // Cache key -> SHA-256 hash
@@ -324,9 +322,9 @@ Each cache entry is stored as a separate file:
 }
 ```
 
-### Atomic Writes
+### Atomic writes
 
-DiskLayer uses temp file + rename for crash-safe writes:
+DiskLayer writes to a temp file, then renames it:
 
 ```ts
 // Write to temp file first
@@ -336,11 +334,11 @@ await fs.writeFile('cache/a1b2...lf.tmp.12345.67890.tmp', data)
 await fs.rename('cache/a1b2...lf.tmp.12345.67890.tmp', 'cache/a1b2...lf')
 ```
 
-If the process crashes mid-write, the temp file is cleaned up on next access.
+If a write fails, DiskLayer deletes the temp file. If the process crashes during a write, the temp file can stay behind, but the previous entry is intact.
 
-### Max Files Enforcement
+### Max files enforcement
 
-When `maxFiles` is exceeded, oldest files (by mtime) are evicted:
+When the cache passes `maxFiles`, DiskLayer deletes the files with the oldest modification time:
 
 ```ts
 new DiskLayer({
@@ -349,9 +347,9 @@ new DiskLayer({
 })
 ```
 
-### Size Limits
+### Size limits
 
-Prevent disk space exhaustion with entry size limits:
+Limit the size of each entry to protect disk space:
 
 ```ts
 new DiskLayer({
@@ -366,9 +364,9 @@ new DiskLayer({
 })
 ```
 
-Oversized entries are treated as corrupted and deleted.
+DiskLayer treats an oversized entry as corrupted and deletes it.
 
-### Write Queue Guard
+### Write queue guard
 
 DiskLayer serializes writes to avoid corrupting files. `maxWriteQueueDepth`
 prevents a slow disk from accumulating unbounded pending writes:
@@ -390,14 +388,14 @@ new DiskLayer({
 
 ## MemcachedLayer
 
-Memcached-backed cache layer with key validation and pluggable serializers.
+Stores values in Memcached.
 
 ### Features
 
-- **Binary protocol**: Compatible with `memjs` and `memcache-client`
-- **Key validation**: Enforces 250-byte key limit
-- **Pluggable serializers**: JSON default, MessagePack supported
-- **Bulk operations**: getMany, deleteMany support
+- Works with `memjs` and `memcache-client`
+- Rejects keys longer than 250 bytes
+- Serializes with JSON by default, or with MessagePack
+- Supports `getMany` and `deleteMany`
 
 ### Configuration
 
@@ -416,9 +414,9 @@ const memcachedLayer = new MemcachedLayer({
 })
 ```
 
-### Key Limit Validation
+### Key limit validation
 
-Memcached enforces a 250-byte key limit. MemcachedLayer validates keys before sending:
+Memcached limits keys to 250 bytes. MemcachedLayer checks the length before it sends a key:
 
 ```ts
 // This throws: key exceeds 250 bytes
@@ -437,9 +435,9 @@ const layer = new MemcachedLayer({
 })
 ```
 
-### Clear Not Supported
+### Clear not supported
 
-Memcached doesn't support pattern-based deletion. Use key prefix rotation instead:
+Memcached doesn’t support pattern-based deletion. Use key prefix rotation instead:
 
 ```ts
 // DON'T do this - throws
@@ -458,9 +456,9 @@ const cache2 = new CacheStack([
 
 ---
 
-## Custom Layers
+## Custom layers
 
-Implement the `CacheLayer` interface to create custom cache backends.
+Implement the `CacheLayer` interface to add your own backend.
 
 ### Interface
 
@@ -491,7 +489,7 @@ interface CacheLayer {
 }
 ```
 
-### Example: Cloudflare KV Layer
+### Example: Cloudflare KV layer
 
 ```ts
 interface KVLayerOptions {
@@ -541,7 +539,7 @@ class KVLayer implements CacheLayer {
 }
 ```
 
-### Example: S3 Layer
+### Example: S3 layer
 
 ```ts
 import { S3Client, GetObjectCommand, PutObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3'
@@ -593,19 +591,19 @@ class S3Layer implements CacheLayer {
 }
 ```
 
-### Best Practices
+### Recommendations {#best-practices}
 
-1. **Implement optional methods**: `getMany`, `setMany`, `deleteMany` provide significant performance improvements
+1. **Implement the bulk methods.** `getMany`, `setMany`, and `deleteMany` replace one call per key with one call per batch.
 
-2. **Return correct TTL**: If your backend supports TTL, implement the `ttl()` method
+2. **Implement `ttl()`** if your backend supports TTLs.
 
-3. **Handle errors gracefully**: Return `null` on network errors instead of throwing
+3. **Do not throw on network errors.** Return `null` instead.
 
-4. **Use `getEntry` for metadata**: If your backend stores metadata (e.g., creation time), implement `getEntry` to support stale-while-revalidate
+4. **Implement `getEntry`** if your backend stores metadata such as the creation time. Stale-while-revalidate needs it.
 
-5. **Set `isLocal` correctly**: This affects distributed invalidation behavior
+5. **Set `isLocal` correctly.** Distributed invalidation depends on it.
 
-6. **Implement `dispose`**: Clean up resources (connections, timers) when the layer is no longer needed
+6. **Implement `dispose`** to close connections and stop timers.
 
 ```ts
 class MyLayer implements CacheLayer {

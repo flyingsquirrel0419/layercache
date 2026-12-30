@@ -1,37 +1,37 @@
 ---
-title: "Observability and Monitoring"
-description: "Monitor cache performance, health, and metrics with built-in tools and integrations"
+title: "Observability and monitoring"
+description: "Read cache metrics, check layer health, and export to Prometheus and OpenTelemetry"
 ---
 
-Layercache provides comprehensive observability features out of the box. Track cache performance, monitor layer health, and integrate with Prometheus and OpenTelemetry.
+Layercache counts every cache operation and can check the health of each layer. You can export the numbers to Prometheus and trace operations with OpenTelemetry.
 
-## Metrics Overview
+## Metrics overview
 
-Layercache automatically tracks detailed metrics for all cache operations:
+`getMetrics()` returns these counters:
 
-### Available Metrics
+### Available metrics
 
-- **hits** - Cache hits across all layers
-- **misses** - Cache misses (no layer had the key)
-- **fetches** - Fetcher function invocations (full misses)
-- **sets** - Write operations
-- **deletes** - Delete operations
-- **backfills** - L1/L2... automatic backfills from deeper layers
-- **invalidations** - Explicit invalidations (by tag, pattern, prefix)
-- **staleHits** - Stale-while-revalidate hits served
-- **refreshes** - Background refresh attempts
-- **refreshErrors** - Background refresh failures
-- **writeFailures** - Write operation failures
-- **singleFlightWaits** - Requests waiting for distributed lock
-- **negativeCacheHits** - Negative cache (null) results served
-- **circuitBreakerTrips** - Circuit breaker activations
-- **degradedOperations** - Operations run in degraded mode
+- `hits`: cache hits across all layers
+- `misses`: cache misses (no layer had the key)
+- `fetches`: fetcher function invocations (full misses)
+- `sets`: write operations
+- `deletes`: delete operations
+- `backfills`: values copied to upper layers from a lower one
+- `invalidations`: explicit invalidations (by tag, pattern, prefix)
+- `staleHits`: stale-while-revalidate hits served
+- `refreshes`: background refresh attempts
+- `refreshErrors`: background refresh failures
+- `writeFailures`: write operation failures
+- `singleFlightWaits`: requests waiting for distributed lock
+- `negativeCacheHits`: negative cache (null) results served
+- `circuitBreakerTrips`: circuit breaker activations
+- `degradedOperations`: operations run in degraded mode
 
-## Getting Metrics
+## Getting metrics
 
 ### getMetrics()
 
-Retrieve a snapshot of all metrics counters:
+Get a snapshot of all counters:
 
 ```tsx
 import { CacheStack, MemoryLayer } from 'layercache'
@@ -70,7 +70,7 @@ console.log(metrics)
 
 ### getHitRate()
 
-Calculate cache hit rate overall and per-layer:
+Get the hit rate overall and for each layer:
 
 ```tsx
 const hitRate = cache.getHitRate()
@@ -86,7 +86,7 @@ console.log(hitRate)
 
 ### getStats()
 
-Get comprehensive stats including layer health:
+Get the metrics plus the state of each layer:
 
 ```tsx
 const stats = cache.getStats()
@@ -119,9 +119,8 @@ cache.resetMetrics()
 
 ### captureMetrics()
 
-Capture the metrics emitted by one async operation without diffing a global
-snapshot. This is useful for namespace-level accounting and other overlapping
-work where multiple operations may run at the same time.
+Get the metrics from one async operation. It works when several operations
+overlap, so you do not need to compare two global snapshots.
 
 ```tsx
 const { result, metrics } = await cache.captureMetrics(async () => {
@@ -132,13 +131,13 @@ console.log(result)
 console.log(metrics.fetches)
 ```
 
-## Health Checks
+## Health checks
 
-Monitor the health of each cache layer with ping checks:
+Ping each cache layer:
 
 ### healthCheck()
 
-Check connectivity and latency for all layers:
+Check whether each layer responds, and how long it takes:
 
 ```tsx
 const health = await cache.healthCheck()
@@ -157,7 +156,7 @@ console.log(health)
 // ]
 ```
 
-### Usage in Health Endpoints
+### Usage in health endpoints
 
 ```tsx
 import express from 'express'
@@ -181,7 +180,7 @@ app.get('/health', async (req, res) => {
 })
 ```
 
-## Prometheus Integration
+## Prometheus integration
 
 Export metrics in Prometheus text format for scraping.
 
@@ -207,7 +206,7 @@ server.listen(9091, () => {
 })
 ```
 
-### Multiple Cache Stacks
+### Multiple cache stacks
 
 ```tsx
 const userCache = new CacheStack([/* ... */])
@@ -219,7 +218,7 @@ const collectMetrics = createPrometheusMetricsExporter([
 ])
 ```
 
-### Example Output
+### Example output
 
 ```
 # HELP layercache_hits_total Total number of cache hits
@@ -245,9 +244,9 @@ layercache_layer_latency_avg_ms{cache="default",layer="memory"} 0.0500
 layercache_layer_latency_avg_ms{cache="default",layer="redis"} 2.3000
 ```
 
-## OpenTelemetry Integration
+## OpenTelemetry integration
 
-Add distributed tracing to cache operations.
+Create a span for each cache operation.
 
 ### Setup
 
@@ -259,9 +258,9 @@ const tracer = trace.getTracer('my-app', '1.0.0')
 const plugin = createOpenTelemetryPlugin(cache, tracer)
 ```
 
-Key-based spans include `layercache.key_hash` by default. Raw cache keys are not exported unless you explicitly pass `{ includeRawKeyAttributes: true }`.
+Key-based spans include `layercache.key_hash` by default. To export raw cache keys, pass `{ includeRawKeyAttributes: true }`.
 
-### Span Events
+### Span events
 
 The plugin emits two types of span events:
 
@@ -286,7 +285,7 @@ The plugin emits two types of span events:
 }
 ```
 
-### Example Traced Operations
+### Example traced operations
 
 ```tsx
 // Each of these creates a span
@@ -302,11 +301,11 @@ await cache.invalidateByTag('user:123')
 plugin.uninstall()
 ```
 
-## Event Hooks
+## Event hooks
 
-CacheStack extends EventEmitter and emits events for all operations.
+CacheStack extends EventEmitter and emits an event for each operation.
 
-### Available Events
+### Available events
 
 | Event | Payload | Description |
 |-------|---------|-------------|
@@ -320,7 +319,7 @@ CacheStack extends EventEmitter and emits events for all operations.
 | `warm` | `{ key }` | Cache warmed |
 | `error` | `{ event, context }` | Operation error |
 
-### Subscribing to Events
+### Subscribing to events
 
 ```tsx
 cache.on('hit', ({ key, layer }) => {
@@ -338,7 +337,7 @@ cache.on('error', ({ event, context }) => {
 })
 ```
 
-### Backfill Tracking
+### Backfill tracking
 
 ```tsx
 cache.on('backfill', ({ key, fromLayer, toLayer }) => {
@@ -346,7 +345,7 @@ cache.on('backfill', ({ key, fromLayer, toLayer }) => {
 })
 ```
 
-### Error Handling
+### Error handling
 
 ```tsx
 cache.on('error', ({ event, context }) => {
@@ -356,17 +355,20 @@ cache.on('error', ({ event, context }) => {
 })
 ```
 
-## HTTP Stats Handler
+## HTTP stats handler
 
-Expose cache statistics via a simple HTTP handler.
+Serve cache statistics as JSON over HTTP.
 
-### Basic Usage
+### Basic usage
+
+The handler returns 403 for every request unless you pass an `authorize` callback.
 
 ```tsx
 import { createCacheStatsHandler } from 'layercache'
+import { authorizeStatsRequest } from './auth'
 import http from 'node:http'
 
-const handler = createCacheStatsHandler(cache)
+const handler = createCacheStatsHandler(cache, { authorize: authorizeStatsRequest })
 
 const server = http.createServer(handler)
 server.listen(9090)
@@ -377,25 +379,18 @@ server.listen(9090)
 ```tsx
 import express from 'express'
 import { createCacheStatsHandler } from 'layercache'
+import { authorizeStatsRequest } from './auth'
 
 const app = express()
 
-app.get('/cache/stats', createCacheStatsHandler(cache))
+app.get('/cache/stats', createCacheStatsHandler(cache, { authorize: authorizeStatsRequest }))
 ```
 
-### With Authorization
+### With authorization
 
-```tsx
-const handler = createCacheStatsHandler(cache, {
-  authorize: async (req) => {
-    const apiKey = req.headers['x-api-key']
-    return apiKey === process.env.STATS_API_KEY
-  },
-  unauthorizedStatusCode: 401
-})
-```
+See [an example callback](./integrations#with-authorization) for the `./auth` module.
 
-### Response Format
+### Response format
 
 ```json
 {
@@ -546,17 +541,17 @@ layercache invalidate --redis redis://localhost:6379 --tag "user:123"
 
 ### Options
 
-- `--redis <url>` - Redis connection URL (required)
-- `--pattern <glob>` - Glob pattern for filtering keys
-- `--key <key>` - Exact key for inspect command
-- `--tag <tag>` - Tag for invalidate command
-- `--tag-index-prefix <prefix>` - Redis key prefix for tag index
+- `--redis <url>`: Redis connection URL (required)
+- `--pattern <glob>`: Glob pattern for filtering keys
+- `--key <key>`: Exact key for inspect command
+- `--tag <tag>`: Tag for invalidate command
+- `--tag-index-prefix <prefix>`: Redis key prefix for tag index
 
-## Monitoring Best Practices
+## Monitoring practices {#monitoring-best-practices}
 
-### 1. Track Hit Rate
+### 1. Track hit rate
 
-Monitor hit rate to ensure cache effectiveness:
+Warn when the hit rate drops:
 
 ```tsx
 setInterval(() => {
@@ -567,7 +562,7 @@ setInterval(() => {
 }, 60000)
 ```
 
-### 2. Alert on Degraded Layers
+### 2. Alert on degraded layers
 
 ```tsx
 cache.on('error', ({ event, context }) => {
@@ -577,7 +572,7 @@ cache.on('error', ({ event, context }) => {
 })
 ```
 
-### 3. Monitor Latency
+### 3. Monitor latency
 
 ```tsx
 const metrics = cache.getMetrics()
@@ -588,7 +583,7 @@ for (const [layer, latency] of Object.entries(metrics.latencyByLayer)) {
 }
 ```
 
-### 4. Track Circuit Breaker
+### 4. Track circuit breaker
 
 ```tsx
 cache.on('error', ({ event, context }) => {
@@ -609,7 +604,7 @@ http.createServer(async (_req, res) => {
 }).listen(9091)
 ```
 
-### 6. Distributed Tracing
+### 6. Distributed tracing
 
 ```tsx
 // Add OpenTelemetry tracing

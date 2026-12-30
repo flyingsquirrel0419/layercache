@@ -11,7 +11,7 @@ import { TagIndex } from '../../src/invalidation/TagIndex'
 import { StampedeGuard } from '../../src/stampede/StampedeGuard'
 import type { CacheGetOptions, CacheLayer } from '../../src/types'
 
-// --- Mock helpers ---
+// Mock helpers
 
 function createMockLayer(name: string, overrides: Partial<CacheLayer> = {}): CacheLayer {
   return {
@@ -109,7 +109,7 @@ describe('CacheStackReader', () => {
     vi.useRealTimers()
   })
 
-  // --- readLayerEntry ---
+  // readLayerEntry
 
   describe('readLayerEntry', () => {
     it('returns null when layer is skipped', async () => {
@@ -159,7 +159,7 @@ describe('CacheStackReader', () => {
     })
   })
 
-  // --- backfill ---
+  // backfill
 
   describe('backfill', () => {
     it('does nothing when upToIndex < 0', async () => {
@@ -250,7 +250,7 @@ describe('CacheStackReader', () => {
     })
   })
 
-  // --- readFromLayers (tested via getPrepared which calls it) ---
+  // readFromLayers (tested via getPrepared which calls it)
 
   describe('readFromLayers', () => {
     it('returns miss when all layers return null', async () => {
@@ -334,7 +334,7 @@ describe('CacheStackReader', () => {
     })
   })
 
-  // --- getPrepared — fresh hit path ---
+  // getPrepared, fresh hit path
 
   describe('getPrepared — fresh hit path', () => {
     it('returns cached value on fresh hit, increments hits', async () => {
@@ -369,7 +369,7 @@ describe('CacheStackReader', () => {
     })
   })
 
-  // --- getPrepared — stale paths ---
+  // getPrepared, stale paths
 
   describe('getPrepared — stale paths', () => {
     it('stale-while-revalidate: returns value, schedules background refresh if fetcher exists', async () => {
@@ -477,7 +477,7 @@ describe('CacheStackReader', () => {
     })
   })
 
-  // --- getPrepared — miss path ---
+  // getPrepared, miss path
 
   describe('getPrepared — miss path', () => {
     it('returns undefined on miss without fetcher', async () => {
@@ -515,7 +515,7 @@ describe('CacheStackReader', () => {
     })
   })
 
-  // --- fetchAndPopulate (tested via getPrepared miss + fetcher) ---
+  // fetchAndPopulate (tested via getPrepared miss + fetcher)
 
   describe('fetchAndPopulate', () => {
     it('successful fetch stores value via storeEntry callback', async () => {
@@ -628,7 +628,7 @@ describe('CacheStackReader', () => {
     })
   })
 
-  // --- fetchWithGuards ---
+  // fetchWithGuards
 
   describe('fetchWithGuards', () => {
     it('rechecks layers for fresh value before fetching', async () => {
@@ -644,7 +644,7 @@ describe('CacheStackReader', () => {
       const fetcher = vi.fn(async () => 'fresh-fetched')
 
       const result = await reader.getPrepared('key:1', fetcher)
-      // The recheck found a fresh value, so the fetcher doesn't run
+      // The recheck found a fresh value, so the fetcher doesn’t run
       expect(result).toBe('recheck-hit')
     })
 
@@ -693,7 +693,7 @@ describe('CacheStackReader', () => {
     })
   })
 
-  // --- waitForFreshValue ---
+  // waitForFreshValue
 
   describe('waitForFreshValue', () => {
     it('polls and returns when fresh value appears', async () => {
@@ -828,7 +828,7 @@ describe('CacheStackReader', () => {
     })
   })
 
-  // --- Background refresh management ---
+  // Background refresh management
 
   describe('background refresh management', () => {
     it('activeRefreshCount tracks in-flight refreshes', () => {
@@ -896,7 +896,7 @@ describe('CacheStackReader', () => {
     })
   })
 
-  // --- resolveSingleFlightOptions ---
+  // resolveSingleFlightOptions
 
   describe('resolveSingleFlightOptions', () => {
     it('returns config values with defaults', async () => {
@@ -924,7 +924,7 @@ describe('CacheStackReader', () => {
     })
   })
 
-  // --- applyFreshReadPolicies ---
+  // applyFreshReadPolicies
 
   describe('applyFreshReadPolicies', () => {
     it('writes refreshed envelope to layers on sliding TTL', async () => {
@@ -985,7 +985,7 @@ describe('CacheStackReader', () => {
     })
   })
 
-  // --- negative cache hits ---
+  // negative cache hits
 
   describe('negative cache hit detection', () => {
     it('increments negativeCacheHits when serving a negative-cache entry', async () => {

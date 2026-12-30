@@ -47,13 +47,15 @@ export function ResultPanel({
 
   const formatTimestamp = (timestamp: number): string => {
     const elapsed = timestamp - startTime;
-    return `[${elapsed}ms]`;
+    return `[${elapsed} ms]`;
   };
 
   return (
     <div className={styles.resultRoot}>
-      <div className={styles.resultTabs}>
+      <div className={styles.resultTabs} role="group" aria-label="Output">
         <button
+          type="button"
+          aria-pressed={activeTab === "logs"}
           onClick={() => onTabChange("logs")}
           className={`${styles.resultTabButton} ${
             activeTab === "logs"
@@ -64,6 +66,8 @@ export function ResultPanel({
           Logs
         </button>
         <button
+          type="button"
+          aria-pressed={activeTab === "layers"}
           onClick={() => onTabChange("layers")}
           className={`${styles.resultTabButton} ${
             activeTab === "layers"
@@ -79,7 +83,7 @@ export function ResultPanel({
         {activeTab === "logs" ? (
           logs.length === 0 ? (
             <div className={styles.resultPlaceholder}>
-              {isRunning ? "Running..." : "Run code to see output here"}
+              {isRunning ? "Running" : layerInfo ? "The code ran without output" : "Run the code to see its output"}
             </div>
           ) : (
             <div className={styles.logList}>
@@ -98,15 +102,12 @@ export function ResultPanel({
           )
         ) : !layerInfo || layerInfo.length === 0 ? (
           <div className={styles.resultPlaceholder}>
-            Run code to inspect layer states
+            {isRunning ? "Running" : "Run the code to see what each layer holds"}
           </div>
         ) : (
           <div className={styles.layerGrid}>
             {layerInfo.map((layer) => (
-              <div
-                key={layer.name}
-                className={styles.layerCard}
-              >
+              <div key={layer.name}>
                 <div className={styles.layerCardHeader}>
                   <strong className={styles.layerName}>{layer.name}</strong>
                   <span className={styles.layerMeta}>
@@ -114,11 +115,11 @@ export function ResultPanel({
                   </span>
                 </div>
                 <div className={styles.layerMetaLine}>
-                  latency: {layer.latencyMs}ms
+                  Latency: {layer.latencyMs} ms
                 </div>
                 {layer.keys.length > 0 && (
                   <div className={styles.layerMetaLineKeys}>
-                    keys: {layer.keys.join(", ")}
+                    Keys: {layer.keys.join(", ")}
                   </div>
                 )}
               </div>

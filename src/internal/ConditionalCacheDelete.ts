@@ -1,13 +1,13 @@
 import type { CacheLayer } from '../types'
 
-/** Internal opt-in for a shared backend with atomic compare-and-delete. */
+/** Internal. Implemented by shared layers that can compare and delete in one step. */
 export const captureConditionalDelete = Symbol.for('layercache.captureConditionalDelete')
 
 export interface ConditionalCacheDelete {
   readonly existed: boolean
   /** Decoded value from the exact bytes used by the atomic delete. Null if absent or undecodable. */
   readonly stored: unknown
-  /** True if the old value was removed or the key is already absent. */
+  /** True if this removed the old value, or the key was already absent. */
   deleteIfUnchanged(): Promise<boolean>
 }
 

@@ -1,50 +1,43 @@
 "use client";
 
 import { Link } from "@rspress/core/theme-original";
-import { ScrollJourney } from "./ScrollJourney";
 import styles from "./home.module.css";
 
 const CAPABILITIES = [
   {
-    tag: "stack",
     title: "Multi-layer stack",
     detail:
-      "Memory, Redis, disk, and Memcached share one read-through interface with automatic backfill.",
+      "Memory, Redis, disk, and Memcached work behind one API. A hit in a lower layer refills the ones above.",
     link: "/docs/layers",
   },
   {
-    tag: "flight",
     title: "Single-flight fetches",
     detail:
-      "Concurrent callers collapse into one fetch locally, with Redis leases for distributed coordination.",
+      "Concurrent requests for the same key share one fetch. A Redis lock extends this across processes.",
     link: "/docs/resilience",
   },
   {
-    tag: "tags",
-    title: "Precise invalidation",
+    title: "Invalidation",
     detail:
-      "Expire by tag, prefix, pattern, or namespace without throwing away stale fallback state.",
+      "Delete keys by tag, prefix, or pattern, or expire them and keep serving the old values as stale.",
     link: "/docs/invalidation",
   },
   {
-    tag: "ops",
-    title: "Operational guardrails",
+    title: "Resilience and metrics",
     detail:
-      "Circuit breakers, timeout controls, Prometheus metrics, OpenTelemetry spans, and CLI inspection.",
+      "Circuit breakers and timeouts for failing origins. Prometheus metrics, OpenTelemetry spans, and a CLI.",
     link: "/docs/observability",
   },
   {
-    tag: "adapters",
     title: "Framework integrations",
     detail:
       "Middleware and helpers for Express, Fastify, Hono, tRPC, GraphQL, and OpenTelemetry.",
     link: "/docs/integrations",
   },
   {
-    tag: "sandbox",
     title: "Browser playground",
     detail:
-      "Run real layercache examples in a worker-based sandbox, right inside this site.",
+      "Run Layercache examples in a sandboxed worker on this site.",
     link: "/playground",
   },
 ];
@@ -74,33 +67,27 @@ function QuickStartCode() {
 export function HomeLanding() {
   return (
     <main className={styles.landing}>
-      <ScrollJourney />
-
       <section className={styles.section}>
-        <p className={styles.sectionEyebrow}>capabilities</p>
-        <h2 className={styles.sectionTitle}>Production concerns, already handled.</h2>
+        <h2 className={styles.sectionTitle}>Features</h2>
         <div className={styles.cards}>
           {CAPABILITIES.map((cap) => (
-            <Link key={cap.tag} className={styles.card} href={cap.link}>
-              <span className={styles.cardTag}>{cap.tag}</span>
+            <Link key={cap.link} className={styles.card} href={cap.link}>
               <h3 className={styles.cardTitle}>{cap.title}</h3>
               <p className={styles.cardDetail}>{cap.detail}</p>
-              <span className={styles.cardMore}>Read the docs →</span>
             </Link>
           ))}
         </div>
       </section>
 
       <section className={styles.section}>
-        <p className={styles.sectionEyebrow}>quick start</p>
-        <h2 className={styles.sectionTitle}>Two layers in nine lines.</h2>
+        <h2 className={styles.sectionTitle}>Quick start</h2>
         <div className={styles.codeWrap}>
           <QuickStartCode />
         </div>
       </section>
 
-      <section className={styles.footerCta}>
-        <h2 className={styles.footerTitle}>Put a cache stack in front of it.</h2>
+      <section className={styles.section}>
+        <h2 className={styles.sectionTitle}>Add Layercache to your project</h2>
         <div className={styles.actions}>
           <Link className={styles.ctaPrimary} href="/docs/getting-started">
             Get started
@@ -111,10 +98,10 @@ export function HomeLanding() {
             target="_blank"
             rel="noreferrer"
           >
-            GitHub
+            View on GitHub
           </a>
         </div>
-        <p className={styles.footerNote}>Apache-2.0 · 1,167 test runs passed · Node.js ≥ 20</p>
+        <p className={styles.footerNote}>Apache-2.0 license. Requires Node.js 20 or later.</p>
       </section>
     </main>
   );

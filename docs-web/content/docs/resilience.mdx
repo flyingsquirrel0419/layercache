@@ -1,26 +1,26 @@
 ---
-title: "Resilience Features"
-description: "Build fault-tolerant caches with graceful degradation and circuit breakers"
+title: "Resilience"
+description: "Handle failing cache layers and origins with graceful degradation and circuit breakers"
 ---
 
-# Resilience Features
+# Resilience {#resilience-features}
 
-Build fault-tolerant caches that handle failures gracefully without cascading errors to your application.
+These options control what happens when a cache layer or the origin fails.
 
-## Table of Contents
+## Table of contents
 
-- [Graceful Degradation](#graceful-degradation)
-- [Circuit Breaker](#circuit-breaker)
+- [Graceful degradation](#graceful-degradation)
+- [Circuit breaker](#circuit-breaker)
 - [Shared cooldown and stale eviction](#shared-cooldown-and-stale-eviction)
-- [Write Policies](#write-policies)
-- [Write Strategies](#write-strategies)
-- [Fetcher Rate Limiting](#fetcher-rate-limiting)
+- [Write policies](#write-policies)
+- [Write strategies](#write-strategies)
+- [Fetcher rate limiting](#fetcher-rate-limiting)
 
 ---
 
-## Graceful Degradation
+## Graceful degradation
 
-When a cache layer fails (e.g., Redis connection timeout), skip it temporarily instead of failing every request.
+When a cache layer fails (for example, a Redis connection timeout), skip it for a while instead of failing every request.
 
 ### Configuration
 
@@ -37,13 +37,13 @@ const cache = new CacheStack([
 })
 ```
 
-### How It Works
+### How it works
 
-1. **First failure**: Layer operation fails (e.g., Redis timeout)
-2. **Mark degraded**: Layer is marked as degraded for `retryAfterMs`
-3. **Skip layer**: Subsequent operations skip the degraded layer
-4. **Retry after cooldown**: After `retryAfterMs`, operations retry the layer
-5. **Recover on success**: First successful operation clears degraded state
+1. An operation on the layer fails, for example with a Redis timeout.
+2. Layercache marks the layer as degraded for `retryAfterMs`.
+3. Operations skip the layer during that time.
+4. After `retryAfterMs`, operations try the layer again.
+5. The first success clears the degraded state.
 
 ### Example
 
@@ -75,7 +75,7 @@ const user4 = await cache.get('user:4')
 // -> If failed: restarts cooldown
 ```
 
-### Per-Layer Degradation
+### Per-layer degradation
 
 Each layer degrades independently:
 
@@ -96,7 +96,7 @@ const data = await cache.get('key')
 // -> Backfills memory
 ```
 
-### Monitoring Degradation
+### Monitoring degradation
 
 ```ts
 const stats = cache.getStats()
@@ -115,9 +115,9 @@ for (const layer of stats.layers) {
 // redis: { healthy: false, degradedUntil: '2024-04-11T12:34:56.789Z' }
 ```
 
-### Health Checks
+### Health checks
 
-Use `healthCheck()` to proactively detect layer issues:
+Call `healthCheck()` to find a failing layer before requests hit it:
 
 ```ts
 const health = await cache.healthCheck()
@@ -137,9 +137,9 @@ for (const result of health) {
 
 ---
 
-## Circuit Breaker
+## Circuit breaker
 
-Stop hammering broken upstream services after repeated failures. Prevents cascading failures and reduces load on struggling systems.
+Stop calling an upstream service after repeated failures, so it gets time to recover.
 
 ### Configuration
 
@@ -152,16 +152,16 @@ const cache = new CacheStack([...], {
 })
 ```
 
-### How It Works
+### How it works
 
-1. **Closed state**: Requests pass through normally
-2. **Failures increment**: Each failure increments a counter
-3. **Trip**: When failures reach `failureThreshold`, circuit trips
-4. **Open state**: Requests fail immediately without calling upstream
-5. **Cooldown**: After `cooldownMs`, enter half-open state
-6. **Half-open**: Allow one request to test recovery
-7. **Recover**: On success, close circuit (reset counter)
-8. **Fail again**: On failure, reopen circuit
+1. While the circuit is closed, requests pass through.
+2. Each failure adds one to a counter.
+3. When the counter reaches `failureThreshold`, the circuit opens.
+4. While it is open, requests fail at once without calling the upstream.
+5. After `cooldownMs`, the circuit becomes half-open.
+6. One request goes through to test the upstream.
+7. If it succeeds, the circuit closes and the counter resets.
+8. If it fails, the circuit opens again.
 
 ### Example
 
@@ -209,9 +209,9 @@ await cache.get('user:9', fetchUser)
 // Circuit state: CLOSED -> circuit resets
 ```
 
-### Per-Operation Circuit Breaker
+### Per-operation circuit breaker
 
-Configure circuit breaker for specific operations:
+Set a circuit breaker for one operation:
 
 ```ts
 // Global circuit breaker
@@ -245,9 +245,9 @@ await cache.get('user:1', fetchUser, {
 })
 ```
 
-### Circuit Breaker Events
+### Circuit breaker events
 
-Monitor circuit breaker state changes:
+Listen for circuit breaker state changes:
 
 ```ts
 cache.on('error', ({ event, context }) => {
@@ -276,17 +276,17 @@ console.log(`Circuit breaker trips: ${metrics.circuitBreakerTrips}`)
   a Redis cooldown without extending any stale window.
 - Use [evict on selected fetcher errors](/docs/api#evict-on-selected-fetcher-errors)
   when an error tells you the old entry should no longer be used, such as a
-  404 or 410. A failed eviction does not replace the fetcher's original error.
+  404 or 410. A failed eviction does not replace the fetcher’s original error.
   Shared backends without conditional deletion, such as Memcached, do not
   provide the same eviction guarantee.
 
-## Write Policies
+## Write policies
 
-Control how write failures are handled when some cache layers fail.
+Choose what a write does when some cache layers fail.
 
-### Strict Mode (Default)
+### Strict mode (default)
 
-Fail if **any** layer fails to write:
+The write fails if any layer fails:
 
 ```ts
 const cache = new CacheStack([
@@ -304,9 +304,9 @@ try {
 }
 ```
 
-### Best-Effort Mode
+### Best-effort mode
 
-Succeed if **at least one** layer writes successfully:
+The write succeeds if at least one layer succeeds:
 
 ```ts
 const cache = new CacheStack([...], {
@@ -319,11 +319,11 @@ await cache.set('user:123', userData)
 // Data is cached in memory only
 ```
 
-### Use Cases
+### Use cases
 
-#### Strict Mode
+#### Strict mode
 
-Use when cache consistency is critical:
+Use it when all layers must hold the same value:
 
 ```ts
 // Financial data: must be consistent across all layers
@@ -332,9 +332,9 @@ const priceCache = new CacheStack([...], {
 })
 ```
 
-#### Best-Effort Mode
+#### Best-effort mode
 
-Use when cache availability is more important than consistency:
+Use it when a partial write is better than an error:
 
 ```ts
 // Session data: better to cache in memory than not at all
@@ -343,7 +343,7 @@ const sessionCache = new CacheStack([...], {
 })
 ```
 
-### Per-Operation Override
+### Per-operation override
 
 ```ts
 // Global: best-effort
@@ -359,13 +359,13 @@ await cache.set('critical:config', config, {
 
 ---
 
-## Write Strategies
+## Write strategies
 
-Control how writes are executed: immediately (write-through) or batched (write-behind).
+Write-through writes to every layer before it returns. Write-behind queues writes and sends them in batches.
 
-### Write-Through (Default)
+### Write-through (default)
 
-Write to all layers immediately before returning:
+Write to all layers before returning:
 
 ```ts
 const cache = new CacheStack([...], {
@@ -379,7 +379,7 @@ await cache.set('user:123', userData)
 // -> Total: ~0.51ms
 ```
 
-### Write-Behind
+### Write-behind
 
 Do not combine write-behind with [Redis tag pruning](/docs/api#prune-expired-redis-tag-members) (`RedisTagIndex.authoritativeValuePrefix`). Use write-through for pruning, or leave the prefix option unset to keep write-behind without pruning. With pruning enabled, sliding TTL writes back only when Redis still holds the exact bytes read. With graceful degradation enabled, a failed automatic miss cleanup does not prevent the request from reaching the origin. Explicit lookups and sweeps still report failures.
 
@@ -402,7 +402,7 @@ await cache.set('user:123', userData)
 // -> Flushed to all layers within 100ms
 ```
 
-### Write-Behind Configuration
+### Write-behind configuration
 
 ```ts
 const cache = new CacheStack([...], {
@@ -420,13 +420,13 @@ const cache = new CacheStack([...], {
 })
 ```
 
-Single-key and `mset()` paths share this ordering boundary because a stale write may need compensating cleanup after its backend call completes. The finite defaults prevent that promise chain from becoming an unbounded memory queue. Saturation rejects with `CacheWriteSaturationError`; handle it as backpressure.
+Single-key writes and `mset()` share this ordering, because a stale write may need cleanup after its backend call completes. The limits stop the queue of pending writes from growing without bound. When a limit is reached, the write rejects with `CacheWriteSaturationError`. Slow down new writes when you see it.
 
-### Use Cases
+### Use cases
 
-#### Write-Through
+#### Write-through
 
-Use for data that must be persisted immediately:
+Use it for data that must be stored before you continue:
 
 ```ts
 // User payments: write to cache immediately
@@ -435,9 +435,9 @@ const paymentCache = new CacheStack([...], {
 })
 ```
 
-#### Write-Behind
+#### Write-behind
 
-Use for high-volume writes where slight delay is acceptable:
+Use it for frequent writes that can reach the backend a little later:
 
 ```ts
 // Analytics events: batch writes for performance
@@ -451,9 +451,9 @@ const analyticsCache = new CacheStack([...], {
 })
 ```
 
-### Manual Flush
+### Manual flush
 
-Manually trigger write-behind flush:
+Flush the queue yourself:
 
 ```ts
 await cache.set('user:123', userData)
@@ -465,9 +465,9 @@ await cache.flushWriteBehindQueue()
 
 ---
 
-## Fetcher Rate Limiting
+## Fetcher rate limiting
 
-Prevent thundering herd problems by limiting concurrent fetcher executions.
+Limit how many fetchers run at the same time.
 
 ### Configuration
 
@@ -482,9 +482,9 @@ const cache = new CacheStack([...], {
 })
 ```
 
-### Scope Options
+### Scope options
 
-#### Global Scope
+#### Global scope
 
 Limit total concurrent fetchers across all keys:
 
@@ -506,9 +506,9 @@ await Promise.all([
 // -> 90 wait in queue
 ```
 
-#### Key Scope
+#### Key scope
 
-Limit concurrent fetchers **per key**:
+Limit concurrent fetchers for each key:
 
 ```ts
 const cache = new CacheStack([...], {
@@ -526,9 +526,9 @@ await Promise.all([
 ])
 ```
 
-#### Fetcher Scope
+#### Fetcher scope
 
-Limit concurrent fetchers **per unique fetcher function**:
+Limit concurrent fetchers for each fetcher function:
 
 ```ts
 const fetchUser = (id: number) => db.findUser(id)
@@ -554,7 +554,7 @@ await Promise.all([
 ])
 ```
 
-### Per-Operation Override
+### Per-operation override
 
 ```ts
 // Global: no rate limiting
@@ -569,9 +569,9 @@ await cache.get('expensive-key', fetchExpensiveData, {
 })
 ```
 
-### Queue Behavior
+### Queue behavior
 
-When rate limit is reached, requests queue and wait:
+When the limit is reached, requests wait in a queue:
 
 ```ts
 const cache = new CacheStack([...], {
@@ -591,9 +591,8 @@ const p3 = cache.get('key3', fetch3)  // Queued
 // When p1 or p2 completes, p3 starts
 ```
 
-By default, saturated internal queues reject new work with a clear overflow
-error. If a caller intentionally prefers availability over strict limiting, use
-`queueOverflow: 'bypass'`:
+By default, a full queue rejects new work with an overflow error. To let
+requests skip the limiter instead, use `queueOverflow: 'bypass'`:
 
 ```ts
 await cache.get('search:expensive', fetchSearch, {
@@ -605,9 +604,9 @@ await cache.get('search:expensive', fetchSearch, {
 })
 ```
 
-### Combining with Stampede Prevention
+### Combining with stampede prevention
 
-Fetcher rate limiting works with stampede prevention:
+You can use fetcher rate limiting and stampede prevention together:
 
 ```ts
 const cache = new CacheStack([...], {
@@ -632,18 +631,18 @@ await Promise.all(
 
 ---
 
-### When a Shared Fetch Times Out
+### When a shared fetch times out
 
 With `stampedeEntryTimeoutMs` set, the first caller to time out stops new
 callers from joining the stuck fetch. Requests already waiting keep their
 own deadlines. A timeout from `backgroundRefreshTimeoutMs` does not cancel
 a shared fetch if a foreground request is still waiting for it. Pass the
-fetcher's `signal` to your origin client so it can stop when the shared
+fetcher’s `signal` to your origin client so it can stop when the shared
 fetch itself is cancelled.
 
-## Best Practices
+## Recommendations {#best-practices}
 
-### 1. Enable Graceful Degradation
+### 1. Enable graceful degradation
 
 ```ts
 // GOOD: Always enable graceful degradation
@@ -652,7 +651,7 @@ const cache = new CacheStack([...], {
 })
 ```
 
-### 2. Use Circuit Breakers for Fragile Dependencies
+### 2. Use circuit breakers for fragile dependencies
 
 ```ts
 // GOOD: Protect fragile upstreams
@@ -671,7 +670,7 @@ await cache.get('fragile-api-key', fetchFromApi, {
 })
 ```
 
-### 3. Use Best-Effort for Non-Critical Data
+### 3. Use best-effort for non-critical data
 
 ```ts
 // GOOD: Use best-effort for non-critical data
@@ -680,7 +679,7 @@ const analyticsCache = new CacheStack([...], {
 })
 ```
 
-### 4. Use Write-Behind for High-Volume Writes
+### 4. Use write-behind for high-volume writes
 
 ```ts
 // GOOD: Batch high-volume writes
@@ -693,7 +692,7 @@ const eventCache = new CacheStack([...], {
 })
 ```
 
-### 5. Rate Limit Expensive Operations
+### 5. Rate limit expensive operations
 
 ```ts
 // GOOD: Rate limit expensive fetchers

@@ -61,8 +61,8 @@ type ReadHit<T> =
   | { found: false; value: undefined; stored: null; state: 'miss' }
 
 class SingleFlightLeaseLostError extends Error {}
-// Distinguishes a failure that must not be retried through coordinator
-// degradation or caught by stale-if-error. Only the original error is public.
+// Marks an error that must not be retried without the coordinator or hidden by
+// stale-if-error. Callers see only the original error.
 class EvictingFetcherError extends Error {
   constructor(readonly original: unknown) {
     super('Fetcher error rejected by evictOnError', { cause: original })
@@ -253,8 +253,8 @@ export class CacheStackReader {
     }
 
     const layer = this.options.layers[0]
-    // The value layer and index share a client. Do not immediately repeat a
-    // failed read against that Redis connection when degradation is active.
+    // The layer and the index use the same Redis. If the read just failed and the
+    // layer is degraded, do not call Redis again.
     if (!layer || this.options.shouldSkipLayer(layer)) return
     try {
       await cleanUpCacheMiss(this.options.tagIndex, key)
@@ -453,8 +453,8 @@ export class CacheStackReader {
     const backoffDuration = this.resolveFailureBackoffDuration(options)
     const clearEpoch = expectedClearEpoch ?? this.options.maintenance.currentClearEpoch()
     const keyEpoch = expectedKeyEpoch ?? this.options.maintenance.currentKeyEpoch(key)
-    // Only the task chosen by the guard registers its controller. Other
-    // callers merely wait on that task and cannot cancel it themselves.
+    // Only the task that the guard runs registers its controller. Other callers
+    // wait for that task and cannot cancel it.
     refreshSignal?.throwIfAborted()
     let controller: AbortController | undefined
     const singleFlightTask = async (): Promise<T | undefined> => {
@@ -492,7 +492,7 @@ export class CacheStackReader {
       }
       const fetchTask: SingleFlightWorker<T> = async (lease) => {
         signal.throwIfAborted()
-        // A previous owner may have populated the cache before this acquisition.
+        // Another process may have filled the cache before this one got the lock.
         const secondHit = await this.readFromLayers<T>(key, options, 'fresh-only')
         signal.throwIfAborted()
         if (secondHit.found) {
@@ -528,8 +528,8 @@ export class CacheStackReader {
         try {
           return await execute(fetchTask, () => this.waitForFreshValue(key, signal, options, fetchTask, execute))
         } catch (error) {
-          // A release failure must not send a failed origin fetch through
-          // the unlocked fallback. Revoked leases and cancellations cannot retry either.
+          // Do not repeat a failed fetch without the lock only because the release
+          // failed. Lost leases and cancellations are not retried either.
           if (
             signal.aborted ||
             error instanceof CacheFailureBackoffError ||
@@ -747,8 +747,8 @@ export class CacheStackReader {
       throw error
     }
 
-    // Cancellation is cooperative; an ignoring fetcher can still resolve,
-    // but its abandoned result must not populate the cache.
+    // A fetcher can ignore the abort signal and still resolve. Return its result,
+    // but do not cache it.
     if (signal.aborted || lease?.isActive() === false) {
       return fetched === null && !this.shouldCacheNullValues(options) ? undefined : fetched
     }
@@ -779,7 +779,7 @@ export class CacheStackReader {
       return undefined
     }
 
-    // Conditional caching: skip storage if shouldCache returns false
+    // Do not store the value if shouldCache returns false.
     if (options?.shouldCache) {
       try {
         if (!options.shouldCache(fetched)) {
@@ -827,8 +827,8 @@ export class CacheStackReader {
     const layers = this.options.layers
     if (layers.some((layer) => this.options.shouldSkipLayer(layer))) return undefined
 
-    // Only explicitly process-local layers can use the local write queue for
-    // safety. Never issue an unconditional delete to a shared custom backend.
+    // The local write queue only protects layers in this process. A shared layer
+    // needs a conditional delete, or another process could lose its write.
     if (layers.some((layer) => layer.isLocal !== true && !supportsConditionalDelete(layer))) {
       this.options.logger.warn?.('evictOnError-unverifiable-shared-layer', { key })
       return undefined
@@ -846,9 +846,8 @@ export class CacheStackReader {
           }
         })
       )
-      // The bytes in a compare-and-delete may already be from a replacement
-      // inserted after the original read. Do not evict or publish a delete
-      // unless every nonempty layer still belongs to the write seen by the fetcher.
+      // A newer value may have replaced the entry since the original read. Evict
+      // only if every layer with a value still holds the write the fetcher saw.
       if (
         snapshot.locals.some(({ stored }) => stored !== null && !sameLogicalWrite(observed, stored)) ||
         snapshot.shared.some(
@@ -941,8 +940,8 @@ export class CacheStackReader {
     const refresh = (async () => {
       try {
         if (this.resolveFailureBackoffDuration(options) !== undefined) {
-          // An advisory read avoids lock and layer round trips during cooldown.
-          // beginAttempt still checks atomically after acquiring the lock.
+          // Check early to skip the lock and layer reads during a cooldown.
+          // beginAttempt checks again, atomically, once the lock is held.
           await this.options.failureBackoff?.assertReady(key)
           controller.signal.throwIfAborted()
         }
@@ -1102,8 +1101,7 @@ function sameLogicalWrite(previous: unknown, current: unknown): boolean {
       before.kind === after?.kind
     )
   }
-  // Legacy values have no write identity. Require an exact match rather
-  // than infer that equal user payloads came from the same write.
+  // Legacy values have no write id, so the whole stored entry must match.
   return sameStoredEntry(previous, current)
 }
 

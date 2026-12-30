@@ -1,30 +1,22 @@
 ---
-title: "Distributed Deployment"
-description: "Coordinate cache operations across multiple servers with Redis-based coordination"
+title: "Distributed deployment"
+description: "Coordinate cache fetches and invalidation across servers through Redis"
 ---
-
-Layercache provides distributed coordination features for multi-server deployments. Prevent stampedes, coordinate invalidations, and maintain consistent tag indexes across your infrastructure.
 
 ## Overview
 
-When running multiple instances of your application, you need to coordinate cache operations to avoid:
+When you run several instances of your application, three problems appear. Layercache has a Redis-based component for each:
 
-1. **Stampedes** - Multiple servers fetching the same uncached key simultaneously
-2. **Stale L1 caches** - Memory layers holding outdated data after writes
-3. **Inconsistent tags** - Different servers with different tag-to-key mappings
-
-Layercache solves these with three Redis-based components:
-
-- **RedisSingleFlightCoordinator** - Distributed request deduplication
-- **RedisInvalidationBus** - Cross-server L1 invalidation via pub/sub
-- **RedisTagIndex** - Shared tag index for consistent invalidations
+- Several servers fetch the same uncached key at once. `RedisSingleFlightCoordinator` lets one of them fetch while the others wait.
+- Memory layers keep old data after another server writes. `RedisInvalidationBus` tells every server to drop its copy.
+- Each server has its own list of which keys belong to a tag. `RedisTagIndex` keeps one shared list.
 
 ## Redis Cluster
 
 Use one `RedisLayer` backed by an [ioredis Cluster client](https://github.com/redis/ioredis#cluster).
 Redis assigns each key to a hash slot and stores it on the owning primary (and
-that primary's configured replicas). Adding several Redis layers to a stack is
-not sharding: the stack can write a copy to each layer.
+that primary’s configured replicas). Adding several Redis layers to a stack is
+not sharding, because the stack can write a copy to each layer.
 
 ```ts
 import { Cluster } from 'ioredis'
@@ -47,19 +39,19 @@ await cache.disconnect()
 await cluster.quit()
 ```
 
-- **Key placement:** Use the layer's literal `prefix`, not ioredis `keyPrefix`.
+- **Key placement.** Use the layer’s literal `prefix`, not ioredis `keyPrefix`.
   Avoid putting a fixed hash tag such as `{myapp}` in the prefix: it sends all
   entries to one slot. Redis distributes slots, not bytes, and does not route
   around a primary simply because it is low on memory. Use the default primary
   reads for read-after-write behavior; replica reads may lag.
-- **Bulk and maintenance:** Single-key commands let ioredis route cross-slot
+- **Bulk and maintenance.** Single-key commands let ioredis route cross-slot
   reads, writes, and deletes in bounded batches. A batch is not atomic and
   may partially succeed on error. Listing, prefix/pattern invalidation, clear,
   and size inspect the known primaries, not replicas. SCAN is not a snapshot:
   maintenance may miss or revisit keys that move during a reshard or failover.
   Repeat maintenance after topology changes if exact coverage matters.
   Keep a dedicated layer prefix; unprefixed clear and discovery remain opt-in.
-- **Related features:** `RedisSingleFlightCoordinator` and
+- **Related features.** `RedisSingleFlightCoordinator` and
   `RedisGenerationStore` use single-key commands and accept this client. Keep
   lock and generation keys outside the data prefix so clear cannot remove
   metadata. `RedisInvalidationBus` supports regular Cluster pub/sub, not
@@ -71,7 +63,7 @@ await cluster.quit()
   Redis client for `RedisTagIndex` when sharing tags. Its multi-key operations
   are not safe on the Cluster client, and adding a hash tag does not make its
   enumeration cluster-wide.
-- **Failures:** ioredis handles topology refresh, MOVED/ASK, and failover for
+- **Failures.** ioredis handles topology refresh, MOVED/ASK, and failover for
   key-routed requests. Configure its retry/connect behavior for your deployment.
   If a command ultimately rejects or hits `commandTimeoutMs`, normal
   `CacheStack` error/degradation settings apply; the timeout does not cancel a
@@ -81,15 +73,15 @@ await cluster.quit()
 
 ## RedisSingleFlightCoordinator
 
-Prevent multiple servers from fetching the same key simultaneously using distributed locking.
+Uses a Redis lock so that only one server fetches a missing key.
 
-### How It Works
+### How it works
 
-1. First server to request a key acquires a Redis lock (SET NX PX)
-2. The lock winner checks for a fresh entry. It calls the origin and writes only on a miss. Lease-protected writes use write-through instead of entering the write-behind queue. If ownership is lost before a queued write starts, that write is skipped.
-3. Other servers wait and poll for the value; a waiter that later wins the lock also rechecks.
-4. Lock is released automatically via Lua script
-5. Waiters read the cached value and return
+1. The first server to request a key takes a Redis lock (`SET NX PX`).
+2. The lock winner checks for a fresh entry. It calls the origin and writes only on a miss. These writes use write-through and skip the write-behind queue. If the server loses the lock before a waiting write starts, it skips the write.
+3. Other servers poll for the value. A waiter that wins the lock later also checks again.
+4. A Lua script releases the lock.
+5. The waiting servers read the cached value and return it.
 
 ### Installation
 
@@ -101,7 +93,7 @@ const redis = new Redis()
 const coordinator = new RedisSingleFlightCoordinator({ client: redis })
 ```
 
-### Basic Setup
+### Basic setup
 
 ```tsx
 const cache = new CacheStack([
@@ -115,7 +107,7 @@ const cache = new CacheStack([
 })
 ```
 
-### Configuration Options
+### Configuration options
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
@@ -126,9 +118,9 @@ const cache = new CacheStack([
 | `singleFlightPollMs` | `number` | `50` | Polling interval in milliseconds |
 | `singleFlightRenewIntervalMs` | `number` | `leaseMs / 2` | Lease renewal interval |
 
-### Lease Renewal
+### Lease renewal
 
-The holder renews the lease during a slow fetch, but Redis caps its expiration at the original acquisition time plus `singleFlightMaxHoldMs`. This cap frees the lock even if the fetcher never settles. Layercache aborts the fetcher's signal before its confirmed lease ends. Fetchers must honor the signal to stop upstream work. If a fetcher ignores cancellation and later resolves, any caller still waiting can receive the result, but it is not stored.
+The holder renews the lease during a slow fetch, but Redis caps its expiration at the original acquisition time plus `singleFlightMaxHoldMs`. This cap frees the lock even if the fetcher never settles. Layercache aborts the fetcher’s signal before its confirmed lease ends. Fetchers must honor the signal to stop upstream work. If a fetcher ignores cancellation and later resolves, any caller still waiting can receive the result, but it is not stored.
 
 ```tsx
 const cache = new CacheStack([/* ... */], {
@@ -139,15 +131,15 @@ const cache = new CacheStack([/* ... */], {
 })
 ```
 
-The lease check is not an atomic fence for writes already dispatched or queued in write-behind mode. The Redis client needs permission to run `EVAL` and the scripts' `TIME`, `SET`, `GET`, `PEXPIRE`, and `DEL` commands.
+The lease check is not an atomic fence for writes already dispatched or queued in write-behind mode. The Redis client needs permission to run `EVAL` and the scripts’ `TIME`, `SET`, `GET`, `PEXPIRE`, and `DEL` commands.
 
-If the origin fetch rejects and releasing the Redis lock also fails, the
-origin error takes precedence. LayerCache reports the release failure as a
+If the origin fetch rejects and releasing the Redis lock also fails, you get
+the origin error. Layercache reports the release failure as a
 separate `single-flight` error with `phase: 'release'`. Graceful degradation
 does not retry the failed origin call outside the lock. A release failure
-after a successful worker is still treated as a coordinator error.
+after a successful fetch still counts as a coordinator error.
 
-### Custom Prefix
+### Custom prefix
 
 ```tsx
 const coordinator = new RedisSingleFlightCoordinator({
@@ -158,15 +150,15 @@ const coordinator = new RedisSingleFlightCoordinator({
 
 ## RedisInvalidationBus
 
-Broadcast invalidations to all servers via Redis pub/sub.
+Sends invalidations to all servers through Redis pub/sub.
 
-### How It Works
+### How it works
 
-1. Server A writes a key
-2. Invalidation message is published to Redis channel
-3. All servers receive the message
-4. Each server invalidates its local memory layer
-5. Tag index is updated (if using RedisTagIndex)
+1. Server A writes a key.
+2. It publishes an invalidation message to a Redis channel.
+3. All servers receive the message.
+4. Each server drops the key from its memory layer.
+5. If you use `RedisTagIndex`, the tag index is updated.
 
 ### Installation
 
@@ -185,7 +177,7 @@ const bus = new RedisInvalidationBus({
 })
 ```
 
-### Basic Setup
+### Basic setup
 
 ```tsx
 const cache = new CacheStack([
@@ -197,7 +189,7 @@ const cache = new CacheStack([
 })
 ```
 
-### Configuration Options
+### Configuration options
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
@@ -207,7 +199,7 @@ const cache = new CacheStack([
 | `signingSecret` | `string \| Buffer` | - | HMAC-SHA256 secret for message authenticity; strongly recommended for shared Redis channels |
 | `logger` | `Logger` | - | Optional logger for errors |
 
-### Invalidation Message Format
+### Invalidation message format
 
 ```tsx
 {
@@ -219,22 +211,22 @@ const cache = new CacheStack([
 }
 ```
 
-### Example Flow
+### Example flow
 
 ```tsx
 // Server A
 await cache.set('user:123', user)
-// → Publishes { keys: ['user:123'], operation: 'write' }
+// Publishes { keys: ['user:123'], operation: 'write' }
 
 // Server B (memory layer)
-// → Receives message, deletes 'user:123' from memory
+// Receives the message and deletes 'user:123' from memory
 
 // Server B (next read)
 await cache.get('user:123', fetchUser)
-// → Miss in memory, hits in Redis, backfills memory
+// Misses in memory, hits in Redis, and backfills memory
 ```
 
-### Custom Channel
+### Custom channel
 
 ```tsx
 const bus = new RedisInvalidationBus({
@@ -246,9 +238,9 @@ const bus = new RedisInvalidationBus({
 })
 ```
 
-### Signed Messages
+### Signed messages
 
-Use `signingSecret` when a Redis channel can be reached by more than one trusted application. Layercache signs published invalidation messages and verifies inbound messages before handlers run. If omitted, the bus runs in unsigned compatibility mode and emits a logger warning when a logger is configured.
+Set `signingSecret` when more than one trusted application can reach the Redis channel. Layercache signs the messages it publishes and checks incoming messages before handlers run. Without a secret, the bus does not sign messages, and logs a warning if you configured a logger.
 
 ```tsx
 const bus = new RedisInvalidationBus({
@@ -259,7 +251,7 @@ const bus = new RedisInvalidationBus({
 })
 ```
 
-All instances on the same channel must use the same secret. Unsigned mode remains available for compatibility with older deployments.
+All instances on the same channel must use the same secret. Unsigned mode is there for older deployments.
 
 ### Cleanup
 
@@ -270,22 +262,21 @@ await cache.disconnect()
 
 ## RedisTagIndex
 
-Maintain a consistent tag index across all servers using Redis sets.
+Keeps one tag index for all servers in Redis sets.
 
-### How It Works
+### How it works
 
-1. When setting a key with tags, add key-to-tags mapping to Redis
-2. Add key to tag-indexed sets for efficient lookups
-3. When invalidating by tag, fetch all keys for that tag
-4. Delete keys and publish invalidations
+1. When you set a key with tags, the index stores which tags the key has.
+2. It also adds the key to a set for each tag.
+3. When you invalidate a tag, the index returns all keys in that set.
+4. Layercache deletes the keys and publishes the invalidations.
 
-### Sharding for Scale
+### Sharding {#sharding-for-scale}
 
-The tag index shards known-keys sets across multiple Redis keys for horizontal scaling:
+The tag index splits its set of known keys across several Redis keys, so writes do not all hit one key.
 
 - Default: 16 shards
-- Set `knownKeysShards: 1` only when you intentionally need the legacy single-set layout
-- Sharding reduces single-key contention
+- Set `knownKeysShards: 1` only if you need the older single-set layout
 
 ### Installation
 
@@ -302,7 +293,7 @@ const tagIndex = new RedisTagIndex({
 })
 ```
 
-### Basic Setup
+### Basic setup
 
 ```tsx
 const cache = new CacheStack([
@@ -317,7 +308,7 @@ await cache.set('user:123', user, { tags: ['user', 'user:123'] })
 await cache.invalidateByTag('user:123')
 ```
 
-### Configuration Options
+### Configuration options
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
@@ -327,7 +318,7 @@ await cache.invalidateByTag('user:123')
 | `knownKeysShards` | `number` | `16` | Number of shards for new known-key writes |
 | `previousKnownKeysShards` | `number` | unset | During a shrink, also scan numbered shards from the previous layout. Must exceed `knownKeysShards` and be at most 65,536. |
 
-### Redis Key Structure
+### Redis key structure
 
 ```
 myapp:tag-index:tag:&lt;tag&gt;           → SET of keys with this tag
@@ -335,7 +326,7 @@ myapp:tag-index:key:&lt;key&gt;           → SET of tags for this key
 myapp:tag-index:keys:&lt;shard&gt;        → SET of all known keys (sharded)
 ```
 
-### Tag Invalidation Flow
+### Tag invalidation flow
 
 ```tsx
 // 1. Set key with tags
@@ -353,7 +344,7 @@ await cache.invalidateByTag('user:123')
 // - Cleans up tag index entries
 ```
 
-### Sharding Example
+### Sharding example
 
 ```tsx
 // The default is already 16; tune explicitly for unusual workloads
@@ -366,7 +357,7 @@ const tagIndex = new RedisTagIndex({
 // Reduces contention on SSCAN/SADD operations
 ```
 
-### Shrinking an Existing Index
+### Shrinking an existing index
 
 To reduce from three shards to two without dropping keys from prefix and pattern operations, keep the same Redis client and index prefix and configure both counts:
 
@@ -385,9 +376,9 @@ const tagIndex = new RedisTagIndex({
 
 This also works when the new count is one: writes use the unnumbered set, and reads still cover the old numbered sets. If multiple previous layouts are still in use, specify the largest previous count.
 
-### Migrating a Legacy Unnumbered Set
+### Migrating a legacy unnumbered set
 
-Older deployments may have a single known-key set at `&lt;prefix&gt;:keys`. Current RedisTagIndex reads that set for compatibility and logs a warning when it exists, but migration avoids repeated fallback scans:
+Older deployments may have a single known-key set at `&lt;prefix&gt;:keys`. RedisTagIndex still reads that set and logs a warning. Migrate it to avoid scanning it on every lookup:
 
 ```bash
 npx layercache migrate-tag-index \
@@ -397,9 +388,9 @@ npx layercache migrate-tag-index \
   --require-tls
 ```
 
-## Complete Distributed Setup
+## Complete distributed setup
 
-Combine all three components for a production-ready distributed cache:
+This example uses all three components:
 
 ```tsx
 import { CacheStack, MemoryLayer, RedisLayer } from 'layercache'
@@ -470,7 +461,7 @@ process.on('SIGTERM', async () => {
 })
 ```
 
-## Architecture Diagram
+## Architecture diagram
 
 ```
 ┌─────────────┐     ┌─────────────┐     ┌─────────────┐
@@ -485,29 +476,29 @@ process.on('SIGTERM', async () => {
 └─────────────┘     └─────────────┘     └─────────────┘
 ```
 
-## Performance Considerations
+## Performance considerations
 
-### Single Flight
+### Single flight
 
-- **Lock acquisition**: ~1-2ms (SET NX)
-- **Polling overhead**: ~50ms intervals
-- **Lease renewal**: Background, non-blocking
+- Taking the lock (`SET NX`) takes ~1-2ms.
+- Waiting servers poll every ~50ms.
+- Lease renewal runs in the background.
 
-### Invalidation Bus
+### Invalidation bus
 
-- **Publish latency**: &lt;1ms
-- **Message size**: ~1KB per invalidation
-- **Subscriber lag**: Network-dependent
+- Publishing takes &lt;1ms.
+- Each message is ~1KB.
+- The delay before other servers react depends on the network.
 
-### Tag Index
+### Tag index
 
-- **Set operations**: O(1) per key
-- **Tag invalidation**: O(n) where n = keys with tag
-- **Sharding**: Reduces contention by factor of shards
+- Adding a key to a set is O(1).
+- Invalidating a tag is O(n), where n is the number of keys with that tag.
+- With n shards, each known-keys set gets about 1/n of the writes.
 
-### Recommended Settings
+### Recommended settings
 
-For high-traffic deployments:
+For deployments with high traffic:
 
 ```tsx
 const cache = new CacheStack([/* ... */], {
@@ -526,7 +517,7 @@ const cache = new CacheStack([/* ... */], {
 
 ## Monitoring
 
-### Track Coordinator Operations
+### Track coordinator operations
 
 ```tsx
 cache.on('error', ({ event, context }) => {
@@ -536,7 +527,7 @@ cache.on('error', ({ event, context }) => {
 })
 ```
 
-### Monitor Bus Messages
+### Monitor bus messages
 
 ```tsx
 cache.on('invalidation', ({ keys, sourceId }) => {
@@ -544,7 +535,7 @@ cache.on('invalidation', ({ keys, sourceId }) => {
 })
 ```
 
-### Check Tag Index Size
+### Check tag index size
 
 ```tsx
 const redis = new Redis()
@@ -554,13 +545,13 @@ console.log(`Tracking ${keys.length} tags`)
 
 ## Troubleshooting
 
-### Lock Timeouts
+### Lock timeouts
 
-If waiters time out after a worker crashes, keep `singleFlightTimeoutMs` longer than the initial lease so their final acquisition attempt can outlive it. A live but hung worker may still hold the lock until `singleFlightMaxHoldMs`; tune the hold and wait budgets independently for the workload.
+If waiters time out after a worker crashes, keep `singleFlightTimeoutMs` longer than the initial lease so their final acquisition attempt can outlive it. A live but hung worker may still hold the lock until `singleFlightMaxHoldMs`; set the hold and wait limits separately.
 
-### Stale L1 Data
+### Stale L1 data
 
-If memory layers aren't invalidating:
+If memory layers keep old values:
 
 ```tsx
 // Ensure broadcast is enabled
@@ -570,9 +561,9 @@ broadcastL1Invalidation: true
 bus.on('error', (err) => console.error('Bus error:', err))
 ```
 
-### Slow Tag Invalidations
+### Slow tag invalidations
 
-If tag invalidations are slow:
+If tag invalidation is slow:
 
 ```tsx
 // Increase shards for parallelization
@@ -582,9 +573,9 @@ tagIndex: new RedisTagIndex({
 })
 ```
 
-### High Redis Memory
+### High Redis memory
 
-If tag index uses too much memory:
+If the tag index uses too much memory:
 
 ```tsx
 // Reduce scan batch size

@@ -1,13 +1,9 @@
 import type { CacheStack } from '../CacheStack'
 
 /**
- * Returns a function that generates a Prometheus-compatible text exposition
- * of the cache metrics from one or more CacheStack instances.
+ * Returns a function that exports the metrics of one or more CacheStack
+ * instances in the Prometheus text format.
  *
- * Now includes per-layer latency gauges (`layercache_layer_latency_avg_ms`,
- * `layercache_layer_latency_max_ms`, `layercache_layer_latency_count`).
- *
- * Usage example:
  * ```ts
  * const collect = createPrometheusMetricsExporter(cache)
  * http.createServer(async (_req, res) => {
@@ -16,8 +12,7 @@ import type { CacheStack } from '../CacheStack'
  * }).listen(9091)
  * ```
  *
- * @param stacks  One or more CacheStack instances. When multiple stacks are
- *                given, each must be named via the optional `name` parameter.
+ * @param stacks One CacheStack, or an array of stacks with a `name` for each.
  */
 export function createPrometheusMetricsExporter(
   stacks: CacheStack | Array<{ stack: CacheStack; name: string }>
@@ -97,12 +92,12 @@ export function createPrometheusMetricsExporter(
       }
     }
 
-    lines.push('') // trailing newline
+    lines.push('') // Ends the output with a newline.
     return lines.join('\n')
   }
 }
 
 function sanitizeLabel(value: string): string {
-  // Prometheus label values must not contain double quotes, backslashes, or newlines/carriage returns
+  // Replace quotes, backslashes, and line breaks, which would break the label.
   return value.replace(/["\\\n\r]/g, '_')
 }

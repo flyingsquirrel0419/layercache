@@ -9,8 +9,8 @@
 <h1 align="center">layercache</h1>
 
 <p align="center">
-  <strong>100 peticiones concurrentes. 1 llamada a la BD. Siempre.</strong><br>
-  <em>Caché multicapa (Memoria → Redis → Disco) con prevención de estampida integrada.</em>
+  <strong>Una API de caché para memoria, Redis y disco.</strong><br>
+  <em>Las peticiones simultáneas de una misma clave comparten una sola consulta.</em>
 </p>
 
 <p align="center">
@@ -25,11 +25,11 @@
 
 <p align="center">
   <a href="https://flyingsquirrel0419.github.io/layercache">Sitio web</a>&nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="#-inicio-rápido">Inicio rápido</a>&nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="#-rendimiento">Rendimiento</a>&nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="#inicio-rápido">Inicio rápido</a>&nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="#rendimiento">Rendimiento</a>&nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="../api.md">Referencia API</a>&nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="#-integraciones">Integraciones</a>&nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="#-comparación">Comparación</a>&nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="#integraciones">Integraciones</a>&nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="#comparación">Comparación</a>&nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="../tutorial.md">Tutorial</a>&nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="../migration-guide.md">Guía de migración</a>
 </p>
@@ -140,23 +140,32 @@ Los comandos de benchmark, fixtures y escenarios están en la [doc de benchmarks
 <td>
 
 ```ts
-import { caching, multiCaching }
+import { createCache }
   from 'cache-manager'
-import { redisStore }
-  from 'cache-manager-redis-yet'
+import KeyvRedis from '@keyv/redis'
+import { CacheableMemory }
+  from 'cacheable'
+import { Keyv } from 'keyv'
 
-const mem = await caching('memory', {
-  max: 100,
-  ttl: 60 * 1000        // ms
+const cache = createCache({
+  stores: [
+    new Keyv({
+      store: new CacheableMemory({
+        lruSize: 100
+      }),
+      ttl: 60_000       // ms
+    }),
+    new Keyv({
+      store: new KeyvRedis(
+        'redis://localhost:6379'
+      ),
+      ttl: 300_000      // ms
+    })
+  ]
 })
-const red = await caching(redisStore, {
-  url: 'redis://localhost:6379',
-  ttl: 300 * 1000       // ms
-})
-const cache = multiCaching([mem, red])
 
-// prevención de estampida:     ❌
-// relleno automático:          ❌
+// prevención de estampida:     parcial
+// relleno automático:          parcial
 // invalidación por etiqueta:   ❌
 ```
 
@@ -196,9 +205,9 @@ const cache = new CacheStack([
 
 |  | node-cache-manager | keyv | cacheable | BentoCache | **layercache** |
 |---|:---:|:---:|:---:|:---:|:---:|
-| Multicapa con autorrelleno | Parcial | Plugin | -- | Parcial | **Yes** |
-| Prevención de estampidas | -- | -- | -- | Parcial | **Yes** |
-| Invalidación por tags | -- | Yes | Yes | Yes | **Yes** |
+| Multicapa con autorrelleno | Parcial | Plugin | Parcial | Parcial | **Yes** |
+| Prevención de estampidas | Parcial | -- | Parcial | Parcial | **Yes** |
+| Invalidación por tags | -- | -- | Yes | Yes | **Yes** |
 | TypeScript-first | Parcial | Yes | Yes | Yes | **Yes** |
 | Hooks de eventos | Yes | Yes | Yes | Yes | **Yes** |
 
@@ -207,12 +216,12 @@ const cache = new CacheStack([
 
 |  | node-cache-manager | keyv | cacheable | BentoCache | **layercache** |
 |---|:---:|:---:|:---:|:---:|:---:|
-| Multicapa con autorrelleno | Parcial | Plugin | -- | Parcial | **Yes** |
-| Prevención de avalanchas | -- | -- | -- | Parcial | **Yes** |
+| Multicapa con autorrelleno | Parcial | Plugin | Parcial | Parcial | **Yes** |
+| Prevención de avalanchas | Parcial | -- | Parcial | Parcial | **Yes** |
 | Single-flight distribuido | -- | -- | -- | -- | **Yes** |
-| Invalidación por tags | -- | Yes | Yes | Yes | **Yes** |
-| Tags distribuidos | -- | -- | -- | -- | **Yes** |
-| Flush L1 entre servidores | -- | -- | -- | Yes | **Yes** |
+| Invalidación por tags | -- | -- | Yes | Yes | **Yes** |
+| Tags distribuidos | -- | -- | Yes | Yes | **Yes** |
+| Flush L1 entre servidores | -- | -- | Yes | Yes | **Yes** |
 | Stale-while-revalidate | -- | -- | -- | Yes | **Yes** |
 | Circuit breaker | -- | -- | -- | Yes | **Yes** |
 | Degradación elegante | -- | -- | -- | Yes | **Yes** |
@@ -222,7 +231,7 @@ const cache = new CacheStack([
 | Compresión | -- | -- | Yes | -- | **Yes** |
 | CLI de administración | -- | -- | -- | -- | **Yes** |
 | TypeScript-first | Parcial | Yes | Yes | Yes | **Yes** |
-| API Wrap / decorador | Yes | -- | -- | Parcial | **Yes** |
+| API Wrap / decorador | Yes | -- | Yes | Parcial | **Yes** |
 | Namespaces | -- | Yes | Yes | Yes | **Yes** |
 | Hooks de eventos | Yes | Yes | Yes | Yes | **Yes** |
 | Capas personalizadas | Parcial | -- | -- | Yes | **Yes** |
@@ -246,7 +255,7 @@ const cache = new CacheStack([
 | **Prevención de avalanchas** | 100 requests concurrentes para la misma clave = 1 sola ejecución del fetcher |
 | **Single-flight distribuido** | Deduplica misses entre instancias con locks de Redis |
 | **Operaciones en lote** | `getMany()` / `setMany()` / `mdelete()` para procesar de golpe |
-| **API `wrap()`** | Envuelve una función y ya — la clave se genera sola y se cachea |
+| **API `wrap()`** | Envuelve una función, genera la clave y guarda el resultado en caché |
 | **Namespaces** | Prefijos jerárquicos para separar zonas de caché |
 | **Calentamiento** | Pre-llena las capas al arrancar, priorizando lo más importante |
 | **Caché de misses** | Resultados como "usuario no encontrado" también se cachean con TTL corto |
@@ -257,14 +266,14 @@ const cache = new CacheStack([
 |---|---|
 | **Invalidación por tags** | Un tag, y se borran todas las claves asociadas en todas las capas |
 | **Invalidación batch de tags** | Varios tags de una vez con semántica `any` / `all` |
-| **Comodines y prefijos** | `user:*` y listo, borra todo lo que coincida |
+| **Comodines y prefijos** | `user:*` borra todo lo que coincida |
 | **Expirar sin borrar** | Marca valores como stale sin eliminarlos para que SWR pueda seguir sirviéndolos |
 | **Rotación por generaciones** | Cambia toda una generación de namespace sin escanear nada |
 | **Stale-while-revalidate** | Devuelve lo cacheado y refresca de fondo |
-| **Stale-if-error** | Si el origen falla, sigue sirviendo lo expirado sin pestañear |
+| **Stale-if-error** | Si el origen falla, sigue sirviendo lo expirado |
 | **TTL deslizante** | Cada lectura renueva la expiración de las claves populares |
 | **TTL adaptativo** | Las claves calientes ven su TTL crecer automáticamente |
-| **Refresh-ahead** | Refresca antes de que expire, sin que nadie lo pida |
+| **Refresh-ahead** | Refresca antes de que expire |
 | **Políticas de TTL** | Alinea expiraciones a medianoche, a la hora en punto, o como quieras |
 | **Opciones de entrada contextuales** | Deriva TTLs y tags del valor cacheado justo antes de almacenarlo |
 
@@ -304,13 +313,13 @@ Se conecta con los frameworks que ya estás usando:
 
 | Framework | Integración |
 |---|---|
-| **Express** | `createExpressCacheMiddleware(cache, opts)` — cachea respuestas con header `x-cache: HIT/MISS` |
-| **Fastify** | `createFastifyLayercachePlugin(cache, opts)` — plugin `fastify.cache`, ruta de stats opcional |
-| **Hono** | `createHonoCacheMiddleware(cache, opts)` — middleware compatible con edge |
-| **tRPC** | `createTrpcCacheMiddleware(cache, prefix, opts)` — middleware de procedimiento |
-| **GraphQL** | `cacheGraphqlResolver(cache, prefix, resolver, opts)` — wrapper de resolver |
+| **Express** | `createExpressCacheMiddleware(cache, opts)`: cachea respuestas con header `x-cache: HIT/MISS` |
+| **Fastify** | `createFastifyLayercachePlugin(cache, opts)`: plugin `fastify.cache`, ruta de stats opcional |
+| **Hono** | `createHonoCacheMiddleware(cache, opts)`: middleware compatible con edge |
+| **tRPC** | `createTrpcCacheMiddleware(cache, prefix, opts)`: middleware de procedimiento |
+| **GraphQL** | `cacheGraphqlResolver(cache, prefix, resolver, opts)`: wrapper de resolver |
 | **Next.js** | Funciona nativamente con App Router y API routes |
-| **OpenTelemetry** | `createOpenTelemetryPlugin(cache, tracer)` — trazado basado en eventos, sin monkey-patching |
+| **OpenTelemetry** | `createOpenTelemetryPlugin(cache, tracer)`: trazado basado en eventos, sin monkey-patching |
 
 <details>
 <summary><b>Ejemplo con Express</b></summary>
@@ -362,10 +371,10 @@ Diseñado para producción con múltiples instancias:
                └────────────┘
 ```
 
-- **Single-flight con Redis** — locks distribuidos para deduplicar misses entre instancias
-- **Bus de invalidación Redis** — invalidación L1 en tiempo real vía Pub/Sub
-- **Índice de tags Redis** — tags compartidos con sharding opcional
-- **Snapshots** — exportar e importar estado entre instancias
+- **Single-flight con Redis**: locks distribuidos para deduplicar misses entre instancias
+- **Bus de invalidación Redis**: invalidación L1 en tiempo real vía Pub/Sub
+- **Índice de tags Redis**: tags compartidos con sharding opcional
+- **Snapshots**: exportar e importar estado entre instancias
 
 <details>
 <summary><b>Configuración distribuida completa</b></summary>
@@ -420,16 +429,16 @@ const cache = new CacheStack(
 
 El directorio [`examples/`](../../examples) tiene proyectos listos para ejecutar:
 
-- [`express-api/`](../../examples/express-api/) — API REST con Express y caché en capas
-- [`nextjs-api-routes/`](../../examples/nextjs-api-routes/) — Next.js App Router con layercache
+- [`express-api/`](../../examples/express-api/): API REST con Express y caché en capas
+- [`nextjs-api-routes/`](../../examples/nextjs-api-routes/): Next.js App Router con layercache
 
 ---
 
 ## Requisitos
 
 - **Node.js** >= 20
-- **TypeScript** >= 5.0 (opcional — totalmente tipado, incluye `.d.ts`)
-- **ioredis** >= 5 (opcional — solo si usas Redis)
+- **TypeScript** >= 5.0 (opcional, incluye los tipos en `.d.ts`)
+- **ioredis** >= 5 (opcional, solo si usas Redis)
 
 <sub>Dependencias en runtime: solo `async-mutex` y `@msgpack/msgpack`</sub>
 
@@ -437,7 +446,7 @@ El directorio [`examples/`](../../examples) tiene proyectos listos para ejecutar
 
 ## Contribuir
 
-Fixes, docs, performance, nuevos adaptadores — todo suma.
+Se aceptan correcciones, documentación, mejoras de rendimiento y nuevos adaptadores.
 
 ```bash
 git clone https://github.com/flyingsquirrel0419/layercache
@@ -452,7 +461,7 @@ Lee la [guía de contribución](../../CONTRIBUTING.md) y el [código de conducta
 
 ## Licencia
 
-[Apache 2.0](../../LICENSE) — úsalo libremente en lo que quieras.
+[Apache 2.0](../../LICENSE)
 
 ---
 

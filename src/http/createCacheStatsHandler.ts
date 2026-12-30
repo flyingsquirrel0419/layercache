@@ -14,7 +14,7 @@ interface CacheStatsHandlerOptions {
 }
 
 /**
- * Creates a small Node HTTP handler that returns `cache.getStats()` as JSON.
+ * Creates a Node HTTP handler that returns `cache.getStats()` as JSON.
  */
 export function createCacheStatsHandler(cache: CacheStack, options: CacheStatsHandlerOptions = {}) {
   if (options.allowPublicAccess === true) {

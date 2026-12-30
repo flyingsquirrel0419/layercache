@@ -233,7 +233,7 @@ export class FetchRateLimiter {
           this.pendingBuckets.add(next.bucketKey)
         }
         this.cleanupBucket(next.bucketKey, bucket, next.options.intervalMs)
-        // Schedule next drain on next tick to prevent recursive event-loop starvation
+        // Drain in a microtask, so drain() does not call itself.
         this.scheduleDrain(0)
       })
     }
@@ -263,8 +263,8 @@ export class FetchRateLimiter {
     if (this.drainScheduled) return
     const deadline = Date.now() + delayMs
     if (this.drainTimer) {
-      // Buckets are independent even though they share a timer. A newly-ready
-      // bucket must therefore replace a later deadline chosen by another key.
+      // All buckets share one timer. If this bucket is ready sooner, replace the
+      // later deadline that another bucket set.
       if (this.drainTimerDeadline !== undefined && this.drainTimerDeadline <= deadline) return
       clearTimeout(this.drainTimer)
       this.drainTimer = undefined
@@ -330,7 +330,7 @@ export class FetchRateLimiter {
 
     if (this.buckets.size >= MAX_BUCKETS) {
       this.evictIdleBuckets()
-      // Hard limit: if eviction could not free enough space, throw
+      // Throw if eviction did not free any space.
       if (this.buckets.size >= MAX_BUCKETS) {
         throw new FetchRateLimitError(`FetchRateLimiter bucket limit (${MAX_BUCKETS}) exceeded.`)
       }

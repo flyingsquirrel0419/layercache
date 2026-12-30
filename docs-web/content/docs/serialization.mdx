@@ -1,26 +1,26 @@
 ---
-title: "Serialization & Compression"
+title: "Serialization and compression"
 description: "Configure data serialization and compression for cache layers"
 ---
 
-# Serialization & Compression
+# Serialization and compression {#serialization--compression}
 
-Control how data is serialized and compressed in cache layers for optimal performance and storage efficiency.
+Choose how cache layers turn values into bytes and whether they compress them.
 
-## Table of Contents
+## Table of contents
 
-- [JSON Serializer](#json-serializer)
-- [MessagePack Serializer](#messagepack-serializer)
-- [Custom Serializers](#custom-serializers)
-- [Prototype Pollution Protection](#prototype-pollution-protection)
+- [JSON serializer](#json-serializer)
+- [MessagePack serializer](#messagepack-serializer)
+- [Custom serializers](#custom-serializers)
+- [Prototype pollution protection](#prototype-pollution-protection)
 - [Compression](#compression)
-- [Serializer Chain](#serializer-chain)
+- [Serializer chain](#serializer-chain)
 
 ---
 
-## JSON Serializer
+## JSON serializer
 
-Default serializer for all cache layers. Uses `JSON.stringify` and `JSON.parse` with prototype pollution protection.
+The default for all cache layers. It uses `JSON.stringify` and `JSON.parse`, and removes keys that could cause prototype pollution.
 
 ### Usage
 
@@ -38,9 +38,9 @@ const data = serializer.deserialize('{"foo":"bar"}')
 // { foo: 'bar' }
 ```
 
-### Built-In Usage
+### Built-in usage
 
-JSON serialization is used by default:
+You do not need to configure it:
 
 ```ts
 import { MemoryLayer, RedisLayer, DiskLayer } from 'layercache'
@@ -58,7 +58,7 @@ const redisJson = new RedisLayer({
 })
 ```
 
-### Handling Special Values
+### Handling special values
 
 ```ts
 const serializer = new JsonSerializer()
@@ -80,9 +80,9 @@ serializer.serialize({ foo: () => {} })
 // '{}'
 ```
 
-### Prototype Pollution Protection
+### Prototype pollution protection
 
-All deserialized data is sanitized to prevent prototype pollution attacks:
+The serializer removes dangerous keys from everything it reads:
 
 ```ts
 const serializer = new JsonSerializer()
@@ -95,9 +95,9 @@ const data = serializer.deserialize('{"__proto__":{"polluted":true}}')
 
 ---
 
-## MessagePack Serializer
+## MessagePack serializer
 
-Binary serialization format that's more compact and faster than JSON.
+A binary format that is smaller than JSON and faster to parse.
 
 ### Installation
 
@@ -125,7 +125,7 @@ const data = serializer.deserialize(payload)
 // { foo: 'bar', num: 42 }
 ```
 
-### Use with Cache Layers
+### Use with cache layers
 
 ```ts
 import { RedisLayer, DiskLayer } from 'layercache'
@@ -144,9 +144,9 @@ const disk = new DiskLayer({
 
 ### Benefits
 
-- **Smaller size**: ~30-50% smaller than JSON for typical data
-- **Faster**: Binary parsing is faster than JSON
-- **Type preservation**: Preserves binary data, dates, etc.
+- Typical data is ~30-50% smaller than in JSON.
+- Parsing is faster than with JSON.
+- Binary data and dates keep their types.
 
 ### Comparison
 
@@ -178,9 +178,9 @@ console.log(`MessagePack size: ${msgpackPayload.length} bytes`)
 
 ---
 
-## Custom Serializers
+## Custom serializers
 
-Implement the `CacheSerializer` interface to create custom serialization logic.
+Implement the `CacheSerializer` interface to use another format.
 
 ### Interface
 
@@ -191,7 +191,7 @@ interface CacheSerializer {
 }
 ```
 
-### Example: CBOR Serializer
+### Example: CBOR serializer
 
 ```ts
 import { encode, decode } from 'cbor'
@@ -215,7 +215,7 @@ const redis = new RedisLayer({
 })
 ```
 
-### Example: Base64 JSON Serializer
+### Example: Base64 JSON serializer
 
 ```ts
 class Base64JsonSerializer implements CacheSerializer {
@@ -239,7 +239,7 @@ const memcached = new MemcachedLayer({
 })
 ```
 
-### Example: Compressing Serializer
+### Example: compressing serializer
 
 ```ts
 import { gzip, ungzip } from 'node:zlib'
@@ -267,13 +267,13 @@ class GzipJsonSerializer implements CacheSerializer {
 
 ---
 
-## Prototype Pollution Protection
+## Prototype pollution protection
 
-All built-in serializers protect against prototype pollution attacks by sanitizing deserialized data.
+All built-in serializers remove dangerous keys from the data they read.
 
-### What is Prototype Pollution?
+### What is prototype Pollution?
 
-Prototype pollution is a vulnerability where attackers modify `Object.prototype` to affect all objects in the application:
+In a prototype pollution attack, an attacker changes `Object.prototype`, which affects every object in the application:
 
 ```json
 {
@@ -285,13 +285,13 @@ Prototype pollution is a vulnerability where attackers modify `Object.prototype`
 
 Without protection, this could make every object have `admin: true`.
 
-### How layercache Protects
+### How layercache protects
 
 layercache uses `StructuredDataSanitizer` to:
 
-1. **Block dangerous keys**: Removes `__proto__`, `constructor`, `prototype`
-2. **Limit depth**: Prevents deeply nested objects (default: 200 levels)
-3. **Limit nodes**: Prevents excessive object size (default: 10,000 nodes)
+1. Remove the keys `__proto__`, `constructor`, and `prototype`
+2. Limit how deep objects can nest (default: 200 levels)
+3. Limit how many nodes an object can have (default: 10,000)
 
 ### Configuration
 
@@ -309,7 +309,7 @@ const data = serializer.deserialize(payload)
 // JsonSerializer uses built-in safe defaults
 ```
 
-### Example: Blocked Attack
+### Example: blocked attack
 
 ```ts
 const serializer = new JsonSerializer()
@@ -327,9 +327,9 @@ const data = serializer.deserialize(maliciousPayload)
 console.log(({} as any).admin)  // undefined (safe!)
 ```
 
-### MessagePack Protection
+### MessagePack protection
 
-MessagePack serializer also sanitizes data:
+The MessagePack serializer removes the same keys:
 
 ```ts
 import { MsgpackSerializer } from 'layercache'
@@ -346,9 +346,9 @@ const data = serializer.deserialize(maliciousMsgpackBuffer)
 
 ## Compression
 
-Reduce memory usage and network bandwidth by compressing cached values. Supported in `RedisLayer`.
+`RedisLayer` can compress values to use less Redis memory and network bandwidth.
 
-### Gzip Compression
+### Gzip compression
 
 ```ts
 import { RedisLayer } from 'layercache'
@@ -373,7 +373,7 @@ const data = await cache.get('large-data')
 // -> Deserialized
 ```
 
-### Brotli Compression
+### Brotli compression
 
 ```ts
 const redis = new RedisLayer({
@@ -384,9 +384,9 @@ const redis = new RedisLayer({
 })
 ```
 
-### Compression Threshold
+### Compression threshold
 
-Skip compression for small values (overhead isn't worth it):
+Skip small values, where compression costs more than it saves:
 
 ```ts
 const redis = new RedisLayer({
@@ -407,9 +407,9 @@ await cache.set('large', largeArray)
 // Stored: ~3KB (compressed)
 ```
 
-### Decompression Max Bytes
+### Decompression max bytes
 
-Prevent decompression bomb attacks:
+Limit the decompressed size, so a small malicious value cannot fill memory:
 
 ```ts
 const redis = new RedisLayer({
@@ -426,9 +426,9 @@ const data = await cache.get('malicious-key')
 // -> Key is deleted from Redis
 ```
 
-### Compression Format
+### Compression format
 
-Compressed values use a custom header format:
+Each compressed value starts with a header:
 
 ```
 LCZ1:<algorithm>:<compressed-data>
@@ -438,14 +438,11 @@ LCZ1:gzip:<gzip-data>
 LCZ1:brotli:<brotli-data>
 ```
 
-This header allows:
-- Format detection on read
-- Future algorithm support
-- Backward compatibility
+The header tells the reader which algorithm was used. Later versions can add algorithms and still read old values.
 
-### Performance Considerations
+### Performance considerations
 
-**Compression tradeoffs:**
+How the options compare:
 
 | Factor | Gzip | Brotli | No Compression |
 |---|---|---|---|
@@ -455,7 +452,7 @@ This header allows:
 | CPU usage | Low | Medium | None |
 | Best for | General use | Storage-constrained | Small values |
 
-**Recommendations:**
+Suggested settings:
 
 ```ts
 // Use gzip for most cases (balanced)
@@ -481,9 +478,9 @@ const redis = new RedisLayer({
 
 ---
 
-## Serializer Chain
+## Serializer chain
 
-Try multiple deserializers in sequence for smooth data format migrations.
+Pass several serializers to change the data format without clearing the cache.
 
 ### Configuration
 
@@ -500,16 +497,16 @@ const redis = new RedisLayer({
 })
 ```
 
-### How It Works
+### How it works
 
-**On write:** Always use the first serializer
+On write, RedisLayer always uses the first serializer:
 
 ```ts
 await cache.set('user:123', userData)
 // Serialized with MsgpackSerializer (first in array)
 ```
 
-**On read:** Try each serializer until one succeeds
+On read, it tries each serializer until one succeeds:
 
 ```ts
 const data = await cache.get('user:123')
@@ -520,9 +517,9 @@ const data = await cache.get('user:123')
 // -> If error: delete key and return null
 ```
 
-### Auto-Migration
+### Auto-migration
 
-A successful fallback read returns the decoded value and attempts to rewrite it with the primary serializer. In Redis, this in-place rewrite requires permission to run `EVAL` and the script's `GET` and `SET` on the cache keys. The rewrite preserves the TTL and does not overwrite a changed or expired entry. If scripting is unavailable or denied, the read can still succeed without rewriting anything.
+A successful fallback read returns the decoded value and attempts to rewrite it with the primary serializer. In Redis, this in-place rewrite requires permission to run `EVAL` and the script’s `GET` and `SET` on the cache keys. The rewrite preserves the TTL and does not overwrite a changed or expired entry. If scripting is unavailable or denied, the read can still succeed without rewriting anything.
 
 ```ts
 // Old data in Redis: JSON format
@@ -535,7 +532,7 @@ const data = await cache.get('user:123')
 // -> If the Redis rewrite succeeds, the next read decodes MessagePack first
 ```
 
-### Migration Example
+### Migration example
 
 ```ts
 // Phase 1: Deploy with JSON only
@@ -564,7 +561,7 @@ const redis = new RedisLayer({
 })
 ```
 
-### Complex Chain
+### Complex chain
 
 ```ts
 import {
@@ -591,9 +588,9 @@ const redis = new RedisLayer({
 
 ---
 
-## Best Practices
+## Recommendations {#best-practices}
 
-### 1. Use MessagePack for Large Data
+### 1. Use MessagePack for large data
 
 ```ts
 // GOOD: MessagePack for large datasets
@@ -605,7 +602,7 @@ const cache = new RedisLayer({
 })
 ```
 
-### 2. Enable Compression for Redis
+### 2. Enable compression for Redis
 
 ```ts
 // GOOD: Reduce Redis memory usage
@@ -616,7 +613,7 @@ const redis = new RedisLayer({
 })
 ```
 
-### 3. Use Serializer Chain for Migrations
+### 3. Use serializer chain for migrations
 
 ```ts
 // GOOD: Support multiple formats during migration
@@ -629,7 +626,7 @@ const redis = new RedisLayer({
 })
 ```
 
-### 4. Set Compression Threshold Appropriately
+### 4. Set a compression threshold {#4-set-compression-threshold-appropriately}
 
 ```ts
 // GOOD: Avoid compressing small values
@@ -640,7 +637,7 @@ const redis = new RedisLayer({
 })
 ```
 
-### 5. Protect Against Decompression Bombs
+### 5. Protect against decompression bombs
 
 ```ts
 // GOOD: Set decompression limit
@@ -651,7 +648,7 @@ const redis = new RedisLayer({
 })
 ```
 
-### 6. Don't Compress Already-Compressed Data
+### 6. Don’t compress already-compressed data
 
 ```ts
 // BAD: Compressing already compressed data

@@ -9,16 +9,14 @@ interface InFlightEntry<T = unknown> {
 
 interface StampedeGuardOptions {
   /**
-   * Maximum number of concurrent in-flight keys. When exceeded, new `execute`
-   * calls for keys that are not already in-flight will throw immediately.
-   * Defaults to 10 000.
+   * Maximum number of keys in flight. Above it, `execute` throws for keys that
+   * are not already in flight. Defaults to 10,000.
    */
   maxInFlight?: number
   /**
-   * Maximum milliseconds each caller waits for a single in-flight task before
-   * rejecting with a timeout error. Timed-out tasks remain counted against
-   * maxInFlight until they settle, while same-key retries may start when capacity
-   * remains. Defaults to no timeout.
+   * Maximum milliseconds a caller waits for a task before it gets a timeout
+   * error. A timed-out task counts toward `maxInFlight` until it settles, but a
+   * retry for the same key can start if there is room. Defaults to no timeout.
    */
   entryTimeoutMs?: number
   /** Called once when an underlying task first exceeds entryTimeoutMs. */
@@ -86,7 +84,7 @@ export class StampedeGuard {
     }
   }
 
-  /** Detaches a timed-out key so a safe, generation-fenced retry can start. */
+  /** Detaches a timed-out key, so a retry can start. */
   releaseTimedOut(key: string): void {
     const entry = this.inFlight.get(key)
     if (!entry || entry.timedOut) return
@@ -113,12 +111,12 @@ export class StampedeGuard {
       const onAbort = () => {
         if (!waiterSignal) return
         if (entry.references > 1) {
-          // The departing refresh must not detach work a foreground reader still needs.
+          // Another caller still needs this task, so only stop waiting for it.
           cleanup()
           reject(waiterSignal.reason)
         } else {
-          // Keep a lone background refresh tracked until its task observes cancellation/settles.
-          // New callers must not join work whose controller has already been aborted.
+          // Nobody else waits, so cancel the task. Detach it first, so new callers do
+          // not join it, but keep waiting until it settles.
           if (this.inFlight.get(key) === entry) this.detachTimedOutEntry(key, entry)
           entry.cancel?.(waiterSignal.reason)
         }
@@ -129,7 +127,7 @@ export class StampedeGuard {
           entry.timeoutError ??= new Error(
             `StampedeGuard: task for key "${key.slice(0, 64)}${key.length > 64 ? '...' : ''}" timed out after ${timeoutMs}ms.`
           )
-          // Existing waiters keep their own deadline; new callers must not join this task.
+          // Other waiters keep their own deadline. New callers must not join this task.
           this.detachTimedOutEntry(key, entry)
           reject(entry.timeoutError)
         }, timeoutMs)
@@ -159,7 +157,7 @@ export class StampedeGuard {
     }
 
     if (entry.timeoutError) {
-      // Detachment allows retries, but only the last waiter can cancel the old task.
+      // The last waiter left, so cancel the timed-out task.
       entry.cancel?.(entry.timeoutError)
     }
   }

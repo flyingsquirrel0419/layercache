@@ -8,7 +8,7 @@ export type Preset = {
 export const presets: Preset[] = [
   {
     id: "basic",
-    title: "Basic Get/Set",
+    title: "Basic get/set",
     description: "Simple cache read-through pattern",
     code: `// Basic get/set operations
 const { cache } = createPlaygroundCache();
@@ -26,7 +26,7 @@ console.log("Stats:", JSON.stringify(cache.getStats()));`,
   },
   {
     id: "multi-layer",
-    title: "Multi-Layer Stack",
+    title: "Multi-layer stack",
     description: "See how data flows across memory, Redis, and disk",
     code: `// Multi-layer cache with backfill
 const { cache, layers } = createPlaygroundCache();
@@ -50,7 +50,7 @@ console.log("Layer info:", JSON.stringify(cache.getLayerInfo(), null, 2));`,
   },
   {
     id: "swr",
-    title: "Stale-While-Revalidate",
+    title: "Stale-while-revalidate",
     description: "Serve stale data while refreshing in background",
     code: `// Simulating stale-while-revalidate pattern
 const { cache } = createPlaygroundCache();
@@ -87,7 +87,7 @@ console.log("Stats:", JSON.stringify(cache.getStats()));`,
   },
   {
     id: "tag-invalidation",
-    title: "Tag Invalidation",
+    title: "Tag invalidation",
     description: "Invalidate cache entries by tag",
     code: `// Tag-based cache invalidation
 const { cache } = createPlaygroundCache();
@@ -121,7 +121,7 @@ console.log("Layer info:", JSON.stringify(cache.getLayerInfo()));`,
   },
   {
     id: "cache-policy",
-    title: "Cache Policy",
+    title: "Cache policy",
     description: "Use shouldCache and fetcher context to avoid caching failed values",
     code: `// Conditional caching with current fetcher context
 const { cache } = createPlaygroundCache();
@@ -152,7 +152,7 @@ console.log("Cached value now:", JSON.stringify(await cache.get("http:api:profil
   },
   {
     id: "entry-introspection",
-    title: "Stored Nulls & getEntry",
+    title: "Stored nulls and getEntry",
     description: "Distinguish stored null values, negative-cache entries, and misses",
     code: `// Store null as a real value and inspect the entry metadata
 const { cache } = createPlaygroundCache();
@@ -177,7 +177,7 @@ console.log("Stats:", JSON.stringify(cache.getStats()));`,
   },
   {
     id: "exact-key-apis",
-    title: "Exact-Key APIs",
+    title: "Exact-key APIs",
     description: "Invalidate or expire individual keys without pattern matching",
     code: `// Exact-key invalidation and expiration
 const { cache } = createPlaygroundCache();
@@ -209,7 +209,7 @@ console.log("Expired multiple exact keys");`,
   },
   {
     id: "generation",
-    title: "Generation Rotation",
+    title: "Generation rotation",
     description: "Rotate cache generations and persist the active generation",
     code: `// Generation-based invalidation with a persisted generation value.
 // In production, store this with RedisGenerationStore.
@@ -232,7 +232,7 @@ console.log("Layer keys:", JSON.stringify(cache.getLayerInfo()[0].keys));`,
   },
   {
     id: "parallel-backfill",
-    title: "Parallel Backfill",
+    title: "Parallel backfill",
     description: "Fill missed upper layers from a lower-layer hit",
     code: `// Parallel backfill from a lower layer into faster upper layers
 const { cache, layers } = createPlaygroundCache();
@@ -274,7 +274,7 @@ console.log("\\nStats:", JSON.stringify(cache.getStats()));`,
   },
   {
     id: "stampede",
-    title: "Stampede Prevention",
+    title: "Stampede prevention",
     description: "Concurrent request deduplication",
     code: `// Simulating stampede prevention
 const { cache } = createPlaygroundCache();
@@ -306,7 +306,7 @@ console.log("Stats:", JSON.stringify(cache.getStats()));`,
   },
   {
     id: "circuit-breaker",
-    title: "Circuit Breaker",
+    title: "Circuit breaker",
     description: "Shared breaker scope for one backend dependency",
     code: `// Simulating shared circuit breaker behavior
 const { cache } = createPlaygroundCache();

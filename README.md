@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>One cache API for memory, Redis, and disk.</strong><br>
-  Reuse one fetch when requests miss the same key together.
+  When many requests miss the same key, only one of them fetches it.
 </p>
 
 <p align="center">
@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="#quick-start">Quick start</a> · <a href="https://layercache.flyingsquirrel.me/demo">▶ Try the live demo</a> · <a href="./docs/api.md">API reference</a> · <a href="./docs/migration-guide.md">Migration</a>
+  <a href="https://layercache.flyingsquirrel.me/">Website</a> · <a href="https://layercache.flyingsquirrel.me/demo">Demo</a> · <a href="./docs/api.md">API reference</a> · <a href="./docs/migration-guide.md">Migration</a>
 </p>
 
 <p align="center">
@@ -21,13 +21,13 @@
 
 ## Quick start
 
-Start with memory, no Redis required. Requires Node.js 20 or newer.
+You need Node.js 20 or newer.
 
 ```sh
 npm install layercache
 ```
 
-Run this as an ES module, for example as `demo.mjs` with `node demo.mjs`:
+Save this as `demo.mjs` and run `node demo.mjs`. It sends 100 requests for one key, using only memory:
 
 ```js
 import { CacheStack, MemoryLayer } from 'layercache'
@@ -42,24 +42,24 @@ async function fetchUser() {
 }
 
 await Promise.all(Array.from({ length: 100 }, () => cache.get('user:42', fetchUser)))
-console.log(originCalls) // 1 in this single-process example
+console.log(originCalls) // 1
 await cache.disconnect()
 ```
 
 ## Demo
 
-[Run 100 simultaneous requests in your browser](https://layercache.flyingsquirrel.me/demo) and compare how many calls reach the origin with and without single-flight. No installation or sign-in.
+[Send 100 requests at once in your browser](https://layercache.flyingsquirrel.me/demo) and compare the number of fetches with and without layercache.
 
 <details>
-<summary>Watch the cache stampede demo</summary>
+<summary>Watch a recording</summary>
 
-<img src="./layercache-stampede.gif" width="720" alt="Recorded demonstration of concurrent requests sharing one origin fetch">
+<img src="./layercache-stampede.gif" width="720" alt="Recording of concurrent requests that share one fetch">
 
 </details>
 
 ## Add Redis
 
-Keep hot keys in memory and use Redis as the shared second layer. A Redis hit can refill memory automatically. Add [DiskLayer](./docs/api.md#disklayer) if you also want local disk storage.
+Use memory as the first layer and Redis as a second layer that all instances share. When Redis has a value that memory does not, layercache copies it to memory. To store values on disk too, add a [DiskLayer](./docs/api.md#disklayer).
 
 ```sh
 npm install layercache ioredis
@@ -76,26 +76,28 @@ const cache = new CacheStack([
 ])
 ```
 
-Default request deduplication is per process. For multiple instances, configure [Redis single-flight](./docs/api.md#distributed-single-flight) to coordinate misses and a [Redis invalidation bus](./docs/api.md#cross-server-l1-invalidation) to invalidate remote memory copies.
+By default, requests share a fetch only within one process. If you run several instances, add:
+
+- [Redis single-flight](./docs/api.md#distributed-single-flight), so instances share a fetch too.
+- [A Redis invalidation bus](./docs/api.md#cross-server-l1-invalidation), so instances drop outdated values from memory.
 
 ## Features
 
-- **Layered reads:** compose memory, Redis, and disk, and refill earlier layers after a hit deeper in the stack.
-- **Tag invalidation:** group related keys and invalidate the group when its source data changes.
-- **Freshness policies:** refresh stale entries in the background or serve them temporarily when the origin fails.
-- **Integration and visibility:** adapters for Express, Fastify, Hono, tRPC, and GraphQL, plus OpenTelemetry and Prometheus support.
+- **Tag invalidation.** Tag related keys and delete them all with one call.
+- **Stale serving.** Serve an expired value while a new one is fetched, or for a limited time when the fetch fails.
+- **Integrations.** Adapters for Express, Fastify, Hono, tRPC, and GraphQL, and exports to OpenTelemetry and Prometheus.
 
 ## Documentation
 
-- [Website](https://layercache.flyingsquirrel.me/) · [API reference](./docs/api.md) · [Tutorial](./docs/tutorial.md) · [Runnable examples](./examples/)
-- [Benchmarks and methodology](./docs/benchmarking.md) · [Comparison](./docs/comparison.md)
+- [API reference](./docs/api.md) · [Tutorial](./docs/tutorial.md) · [Runnable examples](./examples/)
+- [Benchmarks](./docs/benchmarking.md) · [Comparison](./docs/comparison.md)
 - [Migration guide](./docs/migration-guide.md) · [Changelog](./CHANGELOG.md)
 
-The npm badge shows the published version. The default branch may contain changes that have not been released yet.
+The `main` branch can contain changes that are not on npm yet.
 
 ## Contributing
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md) to run tests, report bugs, or propose a change.
+[CONTRIBUTING.md](./CONTRIBUTING.md) explains how to run the tests, report a bug, or propose a change.
 
 ## License
 

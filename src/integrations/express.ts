@@ -91,13 +91,13 @@ export function createExpressCacheMiddleware(cache: CacheStack, options: Express
         return
       }
 
-      // Intercept res.json to capture the response body for caching
+      // Wrap res.json to cache the response body.
       const originalJson = res.json?.bind(res)
       if (originalJson) {
         res.json = (body: unknown) => {
           res.setHeader?.('x-cache', 'MISS')
           if (isSuccessfulStatus(res.statusCode)) {
-            // Fire and forget — don't delay the response
+            // Not awaited, so the write does not delay the response.
             cache.set(key, body, options).catch((err: unknown) => {
               cache.emit('error', {
                 operation: 'set',

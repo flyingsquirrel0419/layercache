@@ -1,21 +1,21 @@
 ---
-title: "CLI Tool"
+title: "CLI"
 description: "Inspect and manage Redis-backed caches from the command line"
 ---
 
 import { PackageManagerTabs } from "@rspress/core/theme-original";
 
-Layercache provides a command-line interface for inspecting and managing Redis-backed caches. Use it to check statistics, list keys, inspect values, and invalidate data without writing code.
+Use the `layercache` command to read statistics, list keys, inspect values, and invalidate data in a Redis-backed cache.
 
 ## Installation
 
-### Global Install
+### Global install
 
 <PackageManagerTabs command="install -g layercache@latest" />
 
 ### Using npx
 
-No installation required:
+Run it without installing:
 
 <PackageManagerTabs command="layercache stats --redis redis://localhost:6379" exec={true} />
 
@@ -23,9 +23,9 @@ No installation required:
 
 ### stats
 
-Display cache statistics with optional pattern filtering.
+Show cache statistics, for all keys or for a pattern.
 
-#### Basic Usage
+#### Basic usage
 
 ```bash
 layercache stats --redis redis://localhost:6379
@@ -40,13 +40,13 @@ layercache stats --redis redis://localhost:6379
 }
 ```
 
-#### With Pattern Filter
+#### With pattern filter
 
 ```bash
 layercache stats --redis redis://localhost:6379 --pattern "user:*"
 ```
 
-#### Use Cases
+#### Use cases
 
 - Check cache size before deployment
 - Monitor key growth over time
@@ -56,7 +56,7 @@ layercache stats --redis redis://localhost:6379 --pattern "user:*"
 
 List all cached keys matching a pattern.
 
-#### Basic Usage
+#### Basic usage
 
 ```bash
 layercache keys --redis redis://localhost:6379
@@ -73,7 +73,7 @@ config:app
 ...
 ```
 
-#### With Pattern Filter
+#### With pattern filter
 
 ```bash
 layercache keys --redis redis://localhost:6379 --pattern "user:*"
@@ -88,18 +88,18 @@ user:3
 ...
 ```
 
-#### Use Cases
+#### Use cases
 
 - Find all keys for a specific entity
 - Debug cache key patterns
-- Export key lists for analysis
+- Export a list of keys
 - Verify tag index contents
 
 ### inspect
 
-Inspect a specific cache key to view metadata and value.
+Show the metadata and value of one key.
 
-#### Basic Usage
+#### Basic usage
 
 ```bash
 layercache inspect --redis redis://localhost:6379 --key "user:123"
@@ -129,7 +129,7 @@ layercache inspect --redis redis://localhost:6379 --key "user:123"
 }
 ```
 
-#### Non-Existent Key
+#### Non-existent key
 
 ```json
 {
@@ -143,16 +143,16 @@ layercache inspect --redis redis://localhost:6379 --key "user:123"
 }
 ```
 
-#### Field Descriptions
+#### Field descriptions
 
-- **exists** - Whether the key exists in Redis
-- **ttlMs** - Remaining TTL in milliseconds (-1 if no expiry, -2 if key does not exist)
-- **sizeBytes** - Size of the stored value in bytes
-- **isEnvelope** - Whether the value is a Layercache envelope (vs raw)
-- **state** - Cache state: `fresh`, `stale`, or `error`
-- **preview** - Value preview with metadata
+- `exists`: whether the key exists in Redis
+- `ttlMs`: remaining TTL in milliseconds (-1 if no expiry, -2 if key does not exist)
+- `sizeBytes`: size of the stored value in bytes
+- `isEnvelope`: whether the value is a Layercache envelope (not a raw value)
+- `state`: `fresh`, `stale`, or `error`
+- `preview`: a preview of the value, with its metadata
 
-#### Use Cases
+#### Use cases
 
 - Debug cache contents
 - Verify TTL configuration
@@ -163,7 +163,7 @@ layercache inspect --redis redis://localhost:6379 --key "user:123"
 
 Invalidate cached data by pattern or tag.
 
-#### By Pattern
+#### By pattern
 
 ```bash
 layercache invalidate --redis redis://localhost:6379 --pattern "user:*"
@@ -178,7 +178,7 @@ layercache invalidate --redis redis://localhost:6379 --pattern "user:*"
 }
 ```
 
-#### By Tag
+#### By tag
 
 ```bash
 layercache invalidate --redis redis://localhost:6379 --tag "user:123"
@@ -193,9 +193,9 @@ layercache invalidate --redis redis://localhost:6379 --tag "user:123"
 }
 ```
 
-#### Safety Guard for Untargeted Invalidation
+#### Safety guard for untargeted invalidation
 
-Running `invalidate` without `--pattern` or `--tag` defaults to matching all keys (`*`). Every explicit pattern made only from `*` and `?`, including `*`, `**`, and `?*`, is also treated as a full-cache invalidation. These forms require `--force` to prevent accidental cache wipes:
+Without `--pattern` or `--tag`, `invalidate` matches all keys (`*`). A pattern made only from `*` and `?`, such as `*`, `**`, or `?*`, also counts as a full-cache invalidation. All of these need `--force`:
 
 ```bash
 # This shows a warning and aborts
@@ -207,7 +207,7 @@ layercache invalidate --redis redis://localhost:6379 --pattern "*" --force
 layercache invalidate --redis redis://localhost:6379 --pattern "?*" --force
 ```
 
-#### Custom Tag Index Prefix
+#### Custom tag index prefix
 
 ```bash
 layercache invalidate \
@@ -216,18 +216,18 @@ layercache invalidate \
   --tag-index-prefix "myapp:tag-index"
 ```
 
-#### Use Cases
+#### Use cases
 
 - Bulk invalidation after data updates
 - Clear user-specific caches on logout
-- Invalidate by entity type (e.g., all products)
+- Invalidate by entity type (for example, all products)
 - Clear tenant-specific data
 
 ### migrate-tag-index
 
 Migrate legacy RedisTagIndex known-key sets into the current sharded layout.
 
-#### Basic Usage
+#### Basic usage
 
 ```bash
 layercache migrate-tag-index \
@@ -243,7 +243,7 @@ layercache migrate-tag-index \
 }
 ```
 
-#### Custom Shard Count
+#### Custom shard count
 
 ```bash
 layercache migrate-tag-index \
@@ -256,7 +256,7 @@ Use this after upgrading an existing RedisTagIndex that previously stored known 
 
 ### prune-tag-index
 
-Remove tag index entries whose Redis value no longer exists, including keys that are never read after they expire. Only run this against the **primary** for a single authoritative RedisLayer using write-through, with the index and values in the same Redis database. Do not use it with write-behind, a shared index covering several independent value stores, or Redis Cluster.
+Remove tag index entries whose Redis value no longer exists, including keys that nobody reads after they expire. Run it only against the primary, for a single authoritative RedisLayer that uses write-through and keeps the index and values in the same Redis database. Do not use it with write-behind, with Redis Cluster, or with one index that covers several independent value stores.
 
 ```bash
 layercache prune-tag-index --redis redis://localhost:6379 \
@@ -264,13 +264,13 @@ layercache prune-tag-index --redis redis://localhost:6379 \
   --force --pages 4
 ```
 
-Both prefixes are required and must match the deployed configuration exactly (including the value prefix's delimiter); a wrong value prefix can remove memberships for live cache entries. This command changes index metadata, not cache payloads. It requires `INFO cluster` and `ROLE` in addition to the RedisTagIndex pruning commands permitted by your ACL. Use the current primary endpoint for Sentinel deployments.
+Both prefixes are required. They must match the deployed configuration exactly, including the delimiter in the value prefix. A wrong value prefix can remove memberships for live cache entries. The command changes index metadata, not cached values. It needs `INFO cluster` and `ROLE` in addition to the RedisTagIndex pruning commands permitted by your ACL. Use the current primary endpoint for Sentinel deployments.
 
 The JSON result includes `cursor`, `pages`, `scanned` and `missing`. Pass a non-null cursor back via `--cursor` on the same configuration, or begin a new sweep after `null`. The default limit is one scan page, up to 100 via `--pages`; Redis may return more members per page than its COUNT hint. Match `--known-key-shards` (default 16) and, during a shard reduction, `--previous-known-key-shards`. Schedule a single sweep worker if you want periodic cleanup.
 
 ## Options
 
-### Global Options
+### Global options
 
 #### `--redis &lt;url&gt;`
 
@@ -288,14 +288,14 @@ Supported formats:
 - `host:port` (simplified)
 - `host` (defaults to port 6379)
 
-When `NODE_ENV=production`, plaintext `redis://` URLs are rejected before any Redis connection is attempted. Use `rediss://` for production Redis endpoints.
+When `NODE_ENV=production`, the CLI rejects plaintext `redis://` URLs before it connects. Use `rediss://` in production.
 
 ```bash
 NODE_ENV=production layercache stats --redis redis://prod-redis.example.com:6379
 # Error: refusing plaintext redis:// connection because NODE_ENV=production.
 ```
 
-### Command-Specific Options
+### Command-specific options
 
 #### `--pattern &lt;glob&gt;`
 
@@ -370,7 +370,7 @@ layercache stats --redis redis://localhost:6379 --require-tls
 
 #### `--allow-plaintext`
 
-Explicitly allow `redis://` when `NODE_ENV=production`. Prefer `rediss://`; this flag is only for controlled environments where plaintext Redis is intentionally accepted.
+Allow `redis://` when `NODE_ENV=production`. Prefer `rediss://`, and use this flag only where you accept plaintext Redis on purpose.
 
 ```bash
 NODE_ENV=production layercache stats --redis redis://localhost:6379 --allow-plaintext
@@ -390,9 +390,9 @@ layercache invalidate --redis redis://localhost:6379 --pattern "*" --force
 layercache invalidate --redis redis://localhost:6379 --pattern "?*" --force
 ```
 
-## Usage Examples
+## Usage examples
 
-### Check Cache Health
+### Check cache health
 
 ```bash
 # Total keys in cache
@@ -404,7 +404,7 @@ layercache stats --redis redis://localhost:6379 --pattern "session:*"
 layercache stats --redis redis://localhost:6379 --pattern "config:*"
 ```
 
-### Debug Cache Issues
+### Debug cache issues
 
 ```bash
 # Inspect a specific key
@@ -417,7 +417,7 @@ layercache inspect --redis redis://localhost:6379 --key "config:app"
 layercache keys --redis redis://localhost:6379 --pattern "user:123:*"
 ```
 
-### Invalidate Data
+### Invalidate data
 
 ```bash
 # Invalidate all user caches
@@ -433,7 +433,7 @@ layercache invalidate --redis redis://localhost:6379 --pattern "session:*"
 layercache invalidate --redis redis://localhost:6379 --tag "tenant:abc"
 ```
 
-### Deployment Scripts
+### Deployment scripts
 
 ```bash
 #!/bin/bash
@@ -454,7 +454,7 @@ echo "After invalidation:"
 layercache stats --redis "$REDIS_URL" --pattern "app:*" --require-tls
 ```
 
-### Monitoring Scripts
+### Monitoring scripts
 
 ```bash
 #!/bin/bash
@@ -472,7 +472,7 @@ while true; do
 done
 ```
 
-### Cron Jobs
+### Cron jobs
 
 ```bash
 # Clear expired sessions hourly
@@ -485,9 +485,9 @@ done
 0 9 * * 1 layercache stats --redis redis://localhost:6379 > /var/log/cache-size.log
 ```
 
-## Error Handling
+## Error handling
 
-### Connection Errors
+### Connection errors
 
 ```bash
 # Invalid URL
@@ -499,16 +499,16 @@ $ layercache stats
 Error: --redis requires a value (e.g. redis://localhost:6379)
 ```
 
-### Scan Limits
+### Scan limits
 
-The CLI stops scanning after 100,000 keys by default to prevent runaway scans. Raise the cap with `--limit` when you intentionally need a larger scan.
+The CLI stops scanning after 100,000 keys by default. Raise the limit with `--limit` if you need a larger scan.
 
 ```bash
 $ layercache keys --redis redis://localhost:6379 --pattern "*"
 Warning: stopped scanning after 100000 keys. Use --limit to raise the scan cap.
 ```
 
-### Missing Keys
+### Missing keys
 
 ```bash
 # Inspect non-existent key
@@ -524,11 +524,11 @@ $ layercache inspect --redis redis://localhost:6379 --key "missing"
 }
 ```
 
-## Best Practices
+## Recommendations {#best-practices}
 
-### 1. Use Specific Patterns
+### 1. Use specific patterns
 
-Avoid scanning all keys:
+Scan only the keys you need:
 
 ```bash
 # Bad - scans entire database
@@ -538,9 +538,9 @@ layercache keys --redis redis://localhost:6379 --pattern "*"
 layercache keys --redis redis://localhost:6379 --pattern "user:*"
 ```
 
-### 2. Use Tag Invalidation
+### 2. Use tag invalidation
 
-Prefer tags over pattern matching:
+Use a tag instead of a pattern when you can:
 
 ```bash
 # Slower - scans and deletes each key
@@ -550,9 +550,9 @@ layercache invalidate --redis redis://localhost:6379 --pattern "user:123:*"
 layercache invalidate --redis redis://localhost:6379 --tag "user:123"
 ```
 
-### 3. Verify Before Invalidating
+### 3. Verify before invalidating
 
-Check what will be invalidated:
+List the keys before you invalidate them:
 
 ```bash
 # First, check what matches
@@ -562,11 +562,11 @@ layercache stats --redis redis://localhost:6379 --pattern "user:*"
 layercache invalidate --redis redis://localhost:6379 --pattern "user:*"
 ```
 
-### 4. Use Connection Pooling
+### 4. Use connection pooling
 
-For frequent CLI operations, use a connection pool or reuse connections in scripts.
+In scripts that run often, reuse connections or use a connection pool.
 
-### 5. Set Timeouts
+### 5. Set timeouts
 
 For slow Redis instances, set connection timeouts:
 
@@ -575,7 +575,7 @@ For slow Redis instances, set connection timeouts:
 # Adjust by modifying Redis client options in your scripts
 ```
 
-## Integration with CI/CD
+## CI/CD {#integration-with-cicd}
 
 ### GitHub Actions
 
@@ -622,9 +622,9 @@ layercache invalidate --redis "$REDIS_URL" --pattern "temp:*"
 exec node server.js
 ```
 
-## Advanced Usage
+## Advanced usage
 
-### Piping to Other Tools
+### Piping to other tools
 
 ```bash
 # Count keys
@@ -640,7 +640,7 @@ layercache keys --redis redis://localhost:6379 --pattern "user:*" > user-keys.tx
 layercache inspect --redis redis://localhost:6379 --key "user:123" | jq '.preview.value'
 ```
 
-### Batch Operations
+### Batch operations
 
 ```bash
 # Invalidate multiple tags
@@ -655,7 +655,7 @@ for pattern in user:* session:* config:*; do
 done
 ```
 
-### Monitoring with Grafana
+### Monitor with Grafana {#monitoring-with-grafana}
 
 Export stats to Prometheus via a cron job:
 

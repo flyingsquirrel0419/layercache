@@ -7,7 +7,7 @@ export const REDIS_URL = process.env.REDIS_URL ?? inject('redisUrl') ?? `redis:/
 
 const POOL_ID = Number.parseInt(process.env.VITEST_POOL_ID ?? '1', 10) || 1
 // Real-redis suites (redis-integration + real-redis-mirror) pin each worker to a
-// private logical db in 1..15 so parallel workers cannot see each other's keys.
+// private logical db in 1..15 so parallel workers cannot see each other’s keys.
 export const REAL_REDIS_DB = 1 + ((POOL_ID - 1) % 15)
 
 const useRealRedis = process.env.LAYERCACHE_TEST_REDIS === 'real'
@@ -45,7 +45,7 @@ function track(instance: Redis): Redis {
  * Creates a Redis client for tests. Unit runs get ioredis-mock (per-file shared
  * in-memory keyspace); the real-redis-mirror vitest project sets
  * LAYERCACHE_TEST_REDIS=real and gets a real client pinned to a worker-scoped
- * logical db so parallel workers cannot see each other's keys. Every instance
+ * logical db so parallel workers cannot see each other’s keys. Every instance
  * (including clients created via duplicate()) is tracked for cleanup.
  */
 export function createTestRedis(options: Pick<RedisOptions, 'stringNumbers'> = {}): Redis {

@@ -9,8 +9,8 @@
 <h1 align="center">layercache</h1>
 
 <p align="center">
-  <strong>100 の同時リクエスト。DB 呼び出し 1 回。常に。</strong><br>
-  <em>スタンピード防止を内蔵したマルチレイヤーキャッシュ（メモリ → Redis → ディスク）。</em>
+  <strong>メモリ、Redis、ディスクを 1 つのキャッシュ API で。</strong><br>
+  <em>同じキーへの同時リクエストは 1 回の取得を共有します。</em>
 </p>
 
 <p align="center">
@@ -25,11 +25,11 @@
 
 <p align="center">
   <a href="https://flyingsquirrel0419.github.io/layercache">ウェブサイト</a>&nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="#-クイックスタート">クイックスタート</a>&nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="#-パフォーマンス">パフォーマンス</a>&nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="#クイックスタート">クイックスタート</a>&nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="#パフォーマンス">パフォーマンス</a>&nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="../api.md">API リファレンス</a>&nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="#-統合">統合</a>&nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="#-比較">比較</a>&nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="#統合">統合</a>&nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="#比較">比較</a>&nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="../tutorial.md">チュートリアル</a>&nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="../migration-guide.md">移行ガイド</a>
 </p>
@@ -140,23 +140,32 @@ Layers: MemoryLayer(ttl=60, maxSize=2000) + RedisLayer(ttl=300)
 <td>
 
 ```ts
-import { caching, multiCaching }
+import { createCache }
   from 'cache-manager'
-import { redisStore }
-  from 'cache-manager-redis-yet'
+import KeyvRedis from '@keyv/redis'
+import { CacheableMemory }
+  from 'cacheable'
+import { Keyv } from 'keyv'
 
-const mem = await caching('memory', {
-  max: 100,
-  ttl: 60 * 1000        // ms
+const cache = createCache({
+  stores: [
+    new Keyv({
+      store: new CacheableMemory({
+        lruSize: 100
+      }),
+      ttl: 60_000       // ms
+    }),
+    new Keyv({
+      store: new KeyvRedis(
+        'redis://localhost:6379'
+      ),
+      ttl: 300_000      // ms
+    })
+  ]
 })
-const red = await caching(redisStore, {
-  url: 'redis://localhost:6379',
-  ttl: 300 * 1000       // ms
-})
-const cache = multiCaching([mem, red])
 
-// スタンピード防止:  ❌
-// 自動バックフィル:  ❌
+// スタンピード防止:  部分
+// 自動バックフィル:  部分
 // タグ無効化:        ❌
 ```
 
@@ -196,9 +205,9 @@ const cache = new CacheStack([
 
 |  | node-cache-manager | keyv | cacheable | BentoCache | **layercache** |
 |---|:---:|:---:|:---:|:---:|:---:|
-| 自動バックフィル付きマルチレイヤー | 部分 | プラグイン | -- | 部分 | **Yes** |
-| スタンピード防止 | -- | -- | -- | 部分 | **Yes** |
-| タグ無効化 | -- | Yes | Yes | Yes | **Yes** |
+| 自動バックフィル付きマルチレイヤー | 部分 | プラグイン | 部分 | 部分 | **Yes** |
+| スタンピード防止 | 部分 | -- | 部分 | 部分 | **Yes** |
+| タグ無効化 | -- | -- | Yes | Yes | **Yes** |
 | TypeScript ファースト | 部分 | Yes | Yes | Yes | **Yes** |
 | イベントフック | Yes | Yes | Yes | Yes | **Yes** |
 
@@ -207,12 +216,12 @@ const cache = new CacheStack([
 
 |  | node-cache-manager | keyv | cacheable | BentoCache | **layercache** |
 |---|:---:|:---:|:---:|:---:|:---:|
-| 自動バックフィル付きマルチレイヤー | 部分 | プラグイン | -- | 部分 | **Yes** |
-| スタンピード防止 | -- | -- | -- | 部分 | **Yes** |
+| 自動バックフィル付きマルチレイヤー | 部分 | プラグイン | 部分 | 部分 | **Yes** |
+| スタンピード防止 | 部分 | -- | 部分 | 部分 | **Yes** |
 | 分散シングルフライト | -- | -- | -- | -- | **Yes** |
-| タグ無効化 | -- | Yes | Yes | Yes | **Yes** |
-| 分散タグ | -- | -- | -- | -- | **Yes** |
-| クロスサーバー L1 フラッシュ | -- | -- | -- | Yes | **Yes** |
+| タグ無効化 | -- | -- | Yes | Yes | **Yes** |
+| 分散タグ | -- | -- | Yes | Yes | **Yes** |
+| クロスサーバー L1 フラッシュ | -- | -- | Yes | Yes | **Yes** |
 | Stale-while-revalidate | -- | -- | -- | Yes | **Yes** |
 | サーキットブレーカー | -- | -- | -- | Yes | **Yes** |
 | グレースフルデグラデーション | -- | -- | -- | Yes | **Yes** |
@@ -222,7 +231,7 @@ const cache = new CacheStack([
 | 圧縮 | -- | -- | Yes | -- | **Yes** |
 | 管理 CLI | -- | -- | -- | -- | **Yes** |
 | TypeScript ファースト | 部分 | Yes | Yes | Yes | **Yes** |
-| Wrap / デコレーター API | Yes | -- | -- | 部分 | **Yes** |
+| Wrap / デコレーター API | Yes | -- | Yes | 部分 | **Yes** |
 | ネームスペース | -- | Yes | Yes | Yes | **Yes** |
 | イベントフック | Yes | Yes | Yes | Yes | **Yes** |
 | カスタムレイヤー | 部分 | -- | -- | Yes | **Yes** |
@@ -304,13 +313,13 @@ const cache = new CacheStack([
 
 | フレームワーク | 統合 |
 |---|---|
-| **Express** | `createExpressCacheMiddleware(cache, opts)` — `x-cache: HIT/MISS` ヘッダー付きでレスポンスを自動キャッシュ |
-| **Fastify** | `createFastifyLayercachePlugin(cache, opts)` — `fastify.cache` プラグイン登録、統計ルートも選べる |
-| **Hono** | `createHonoCacheMiddleware(cache, opts)` — エッジ環境でも動くミドルウェア |
-| **tRPC** | `createTrpcCacheMiddleware(cache, prefix, opts)` — プロシージャミドルウェア |
-| **GraphQL** | `cacheGraphqlResolver(cache, prefix, resolver, opts)` — フィールドリゾルバーラッパー |
+| **Express** | `createExpressCacheMiddleware(cache, opts)`：`x-cache: HIT/MISS` ヘッダー付きでレスポンスを自動キャッシュ |
+| **Fastify** | `createFastifyLayercachePlugin(cache, opts)`：`fastify.cache` プラグイン登録、統計ルートも選べる |
+| **Hono** | `createHonoCacheMiddleware(cache, opts)`：エッジ環境でも動くミドルウェア |
+| **tRPC** | `createTrpcCacheMiddleware(cache, prefix, opts)`：プロシージャミドルウェア |
+| **GraphQL** | `cacheGraphqlResolver(cache, prefix, resolver, opts)`：フィールドリゾルバーラッパー |
 | **Next.js** | App Router、API ルートでそのまま使える |
-| **OpenTelemetry** | `createOpenTelemetryPlugin(cache, tracer)` — monkey-patch 不要のイベント駆動トレーシング |
+| **OpenTelemetry** | `createOpenTelemetryPlugin(cache, tracer)`：monkey-patch 不要のイベント駆動トレーシング |
 
 <details>
 <summary><b>Express の例</b></summary>
@@ -362,10 +371,10 @@ export async function GET(_req: Request, { params }: { params: { id: string } })
                └────────────┘
 ```
 
-- **Redis シングルフライト** — 分散ロックでインスタンス間の重複 fetch を防止
-- **Redis 無効化バス** — Pub/Sub で L1 キャッシュをリアルタイムに無効化
-- **Redis タグインデックス** — 共有タグトラッキング、シャーディングも OK
-- **スナップショット** — インスタンス間でキャッシュ状態をエクスポート / インポート
+- **Redis シングルフライト**：分散ロックでインスタンス間の重複 fetch を防止
+- **Redis 無効化バス**：Pub/Sub で L1 キャッシュをリアルタイムに無効化
+- **Redis タグインデックス**：共有タグトラッキング、シャーディングも OK
+- **スナップショット**：インスタンス間でキャッシュ状態をエクスポート / インポート
 
 <details>
 <summary><b>完全な分散構成</b></summary>
@@ -420,16 +429,16 @@ const cache = new CacheStack(
 
 [`examples/`](../../examples) ディレクトリにすぐ動かせるプロジェクトがあります：
 
-- [`express-api/`](../../examples/express-api/) — Express REST API に階層キャッシュを適用
-- [`nextjs-api-routes/`](../../examples/nextjs-api-routes/) — Next.js App Router に layercache を統合
+- [`express-api/`](../../examples/express-api/)：Express REST API に階層キャッシュを適用
+- [`nextjs-api-routes/`](../../examples/nextjs-api-routes/)：Next.js App Router に layercache を統合
 
 ---
 
 ## 要件
 
 - **Node.js** >= 20
-- **TypeScript** >= 5.0（オプション — 型定義付き、`.d.ts` 同梱）
-- **ioredis** >= 5（オプション — Redis を使わないなら不要）
+- **TypeScript** >= 5.0（オプション、型定義付き、`.d.ts` 同梱）
+- **ioredis** >= 5（オプション、Redis を使わないなら不要）
 
 <sub>ランタイム依存は `async-mutex` と `@msgpack/msgpack` のみ</sub>
 
@@ -437,7 +446,7 @@ const cache = new CacheStack(
 
 ## コントリビュート
 
-バグ修正、ドキュメント改善、パフォーマンス最適化、新しいアダプター — なんでも歓迎。
+バグ修正、ドキュメント改善、パフォーマンス最適化、新しいアダプターを歓迎します。
 
 ```bash
 git clone https://github.com/flyingsquirrel0419/layercache
@@ -452,7 +461,7 @@ npm run lint && npm test && npm run build:all
 
 ## ライセンス
 
-[Apache 2.0](../../LICENSE) — 個人・商用問わず自由に使えます。
+[Apache 2.0](../../LICENSE)。個人・商用問わず自由に使えます。
 
 ---
 

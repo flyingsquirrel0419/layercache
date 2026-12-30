@@ -115,9 +115,8 @@ export class CacheStackMaintenance {
   }
 
   async runSerializedWrites<T>(keys: string[], operation: () => Promise<T>): Promise<T> {
-    // One shared tail per touched key is the ordering boundary: it keeps bulk
-    // and single-key paths from bypassing each other while admission limits
-    // bound the promises and key strings retained by that boundary.
+    // Each key has one promise chain, shared by bulk and single-key writes, so
+    // they run in order. The limits cap how many promises and keys are kept.
     const uniqueKeys = [...new Set(keys)].sort()
     if (uniqueKeys.length === 0) {
       return operation()
@@ -256,9 +255,8 @@ export class CacheStackMaintenance {
       this.keyEpochs.delete(oldestKey)
       deleted += 1
     }
-    // Pruned keys become indistinguishable from never-seen keys. Rotating the
-    // absent token invalidates any operation holding their old token instead
-    // of letting a pruned key pass an ABA-style stale-write check.
+    // A pruned key now looks like a key that was never written. Change the epoch
+    // for absent keys, so an older operation on a pruned key counts as outdated.
     if (deleted > 0) this.absentKeyEpoch = this.allocateKeyEpoch()
   }
 

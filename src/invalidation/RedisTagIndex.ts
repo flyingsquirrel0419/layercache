@@ -17,8 +17,8 @@ const DEFAULT_KNOWN_KEYS_SHARDS = 16
 const MAX_TRANSITION_SHARDS = 65_536
 const MAX_MEMBERSHIP_ATTEMPTS = 8
 
-// The client supplies the entire key list, including forward sets from its
-// previous read. Compare that snapshot before changing any Redis keys.
+// KEYS includes the tag sets that the client read earlier. The script checks
+// that those tags are still current before it changes anything.
 const REPLACE_MEMBERSHIPS = `
 local key = ARGV[1]
 local remove = ARGV[2] == '1'
@@ -135,18 +135,19 @@ interface RedisTagIndexOptions {
   scanCount?: number
   /** Number of shards for known-key sets. Defaults to 16. */
   knownKeysShards?: number
-  /** During a shard-count reduction, also visit numbered shards from this previous count. */
+  /** Previous shard count. Set it while you reduce the count, so the old shards are still read. */
   previousKnownKeysShards?: number
   /** Optional logger for legacy index warnings. */
   logger?: CacheLogger
   /**
-   * Optional RedisLayer key prefix when that layer is the only authoritative store
-   * and uses this same standalone/Sentinel primary and database. Enables lazy
-   * cleanup of missing values. Requires write-through in CacheStack. Leave unset
-   * when using write-behind, independent stores, or multiple layers.
+   * Key prefix of the RedisLayer. Set it to remove index entries whose value no
+   * longer exists. This requires that:
+   * - the RedisLayer is the only layer
+   * - it uses the same standalone or Sentinel Redis and database as this index
+   * - the CacheStack uses write-through
    */
   authoritativeValuePrefix?: string
-  /** Opt into per-entry atomic CacheStack writes on the authoritative Redis instance (Redis 7+). */
+  /** Write each value and its tags in one atomic step. Requires Redis 7 or newer. */
   atomicValueWrites?: boolean
 }
 
@@ -276,8 +277,8 @@ export class RedisTagIndex implements CacheTagIndex {
   }
 
   async [CLEAN_UP_CACHE_MISS](key: string): Promise<void> {
-    // A miss may be stale by the time we reach the shared index. Only prune
-    // when the same Redis operation can verify that the payload is still absent.
+    // The value may exist again by now. Prune only in a script that also checks
+    // that the value is still absent.
     const prefix = this.authoritativeValuePrefix
     if (prefix !== undefined) await this.retainIndexedKey(key, `${prefix}${key}`)
   }
@@ -323,8 +324,8 @@ export class RedisTagIndex implements CacheTagIndex {
 
     for (let attempt = 0; attempt < MAX_MEMBERSHIP_ATTEMPTS; attempt++) {
       const previousTags = await this.client.smembers(reverseKey)
-      // For a retag that lost the snapshot race, the other writer may own
-      // the payload. Keep both sets rather than deleting the winner's tags.
+      // Another writer changed the tags first, and the stored value may be theirs.
+      // Keep both sets of tags.
       const nextTags = !remove && attempt > 0 ? [...new Set([...previousTags, ...tags])] : tags
       const keys = [
         reverseKey,
@@ -346,21 +347,21 @@ export class RedisTagIndex implements CacheTagIndex {
         )
       } catch (error) {
         if (!isEvalUnavailable(error)) throw error
-        // The server rejected EVAL before running it. An ambiguous failure
-        // (e.g. a timeout) must not repeat a possibly committed mutation.
+        // Redis rejected EVAL before running it, so a retry is safe. After another
+        // error, such as a timeout, the change may already be saved.
         if (attempt > 0 && !remove) throw new Error('RedisTagIndex requires scripting to preserve concurrent retags.')
         await this.replaceLegacyMemberships(key, previousTags, nextTags, remove)
         return
       }
 
-      // stringNumbers clients represent integer replies as strings.
+      // ioredis returns integers as strings with stringNumbers: true.
       if (committed === 1 || committed === '1') return
       if (preserveOnConflict && (committed === 0 || committed === '0')) return
       if (committed === -1 || committed === '-1') {
         throw new Error('WRONGTYPE RedisTagIndex requires set keys.')
       }
       if (committed === -2 || committed === '-2') {
-        // The TYPE ACL was denied during read-only script preflight.
+        // An ACL denied TYPE, so the script stopped before it wrote anything.
         if (attempt > 0 && !remove) throw new Error('RedisTagIndex requires scripting to preserve concurrent retags.')
         await this.replaceLegacyMemberships(key, previousTags, nextTags, remove)
         return
@@ -379,8 +380,8 @@ export class RedisTagIndex implements CacheTagIndex {
     const reverseKey = this.keyTagsKey(key)
     const knownKey = this.knownKeysKeyFor(key)
     const next = new Set(tags)
-    // With scripts disabled we cannot prevent interleaved retags, but never
-    // temporarily remove a key from a tag that the same operation retains.
+    // Without scripts, another retag can run in between. At least never remove a
+    // key from a tag that it keeps, not even for a moment.
     const pipeline = this.client.pipeline()
     for (const tag of tags) {
       pipeline.sadd(this.tagKeysKey(tag), key)
@@ -562,10 +563,10 @@ export class RedisTagIndex implements CacheTagIndex {
   }
 
   /**
-   * Checks one Redis SSCAN page of known keys. Reuse the returned cursor until
-   * it is null to sweep configured shards, including the legacy set and any
-   * retained shards from previousKnownKeysShards. Redis COUNT is a
-   * hint, not a strict page size. This requires authoritativeValuePrefix.
+   * Checks one SSCAN page of known keys and prunes those whose value is missing.
+   * To check all keys, pass the returned cursor back until it is null. This
+   * covers the legacy set and shards from `previousKnownKeysShards`. The page
+   * size can vary. Requires `authoritativeValuePrefix`.
    */
   async pruneMissingKeys(cursor = '0:0'): Promise<{ cursor: string | null; scanned: number; missing: number }> {
     if (this.authoritativeValuePrefix === undefined) {
@@ -619,7 +620,7 @@ export class RedisTagIndex implements CacheTagIndex {
         this.legacyKnownKeysKey(),
         ...tags.map((tag) => this.tagKeysKey(tag))
       ])
-      // After a shard-count change, the scanned shard can differ from today's hash.
+      // After a shard-count change, the key can be in a shard other than its current one.
       if (discoveredIndexKey !== undefined) memberships.add(discoveredIndexKey)
       const keys = [valueKey, reverse, ...memberships]
       const result = await this.client.eval(PRUNE_MISSING_KEY, keys.length, ...keys, key, tags.length, ...tags)
@@ -627,7 +628,7 @@ export class RedisTagIndex implements CacheTagIndex {
       if (result === 0 || result === '0') return false
       if (result === -2 || result === '-2') throw new Error('WRONGTYPE RedisTagIndex requires set keys.')
     }
-    // Keep a contended member rather than removing an association we couldn't verify.
+    // The entry kept changing. Keep it, because we could not check it.
     return true
   }
 

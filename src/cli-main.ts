@@ -146,7 +146,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
 
       const keys = await scanKeys(redis, effectivePattern, args.scanLimit ?? DEFAULT_SCAN_MAX_KEYS)
 
-      // Require --force for untargeted or explicitly broad bulk invalidation.
+      // Require --force to invalidate everything or use a wildcard-only pattern.
       if (requiresForceForInvalidationPattern(effectivePattern) && !args.force && keys.length > 0) {
         process.stderr.write(`Warning: this operation will invalidate ${keys.length} keys. Use --force to confirm.\n`)
         return
@@ -457,7 +457,7 @@ function isPlaintextRedisUrl(url: string): boolean {
     const parsed = new URL(url)
     return parsed.protocol === 'redis:'
   } catch {
-    // Bare host:port — no TLS
+    // A bare host:port has no TLS.
     return true
   }
 }
@@ -470,7 +470,7 @@ function maskRedisUrl(url: string): string {
     }
     return parsed.toString()
   } catch {
-    // Bare host:port — no credentials to mask
+    // Not a parsable URL. Mask a password if there is one.
     return url.replace(/:([^@/]+)@/, ':***@')
   }
 }

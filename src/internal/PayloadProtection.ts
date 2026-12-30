@@ -10,41 +10,37 @@ const HMAC_LENGTH = 32
 export interface PayloadProtectionOptions {
   /**
    * Key used to encrypt cached data at rest (AES-256-GCM).
-   * Accepts a string (UTF-8 encoded) or a Buffer. The raw key material is
-   * hashed with SHA-256 to produce the actual cipher key.
+   * Accepts a UTF-8 string or a Buffer. The cipher key is its SHA-256 hash.
    */
   encryptionKey?: string | Buffer
   /**
-   * Key used to sign cached data for integrity verification (HMAC-SHA256).
-   * Accepts a string (UTF-8 encoded) or a Buffer. The raw key material is
-   * hashed with SHA-256 to produce the actual HMAC key.
+   * Key used to sign cached data (HMAC-SHA256), so changes are detected.
+   * Accepts a UTF-8 string or a Buffer. The HMAC key is its SHA-256 hash.
    *
-   * Ignored when `encryptionKey` is also provided — AES-GCM already provides
-   * integrity via its authentication tag.
+   * Ignored when `encryptionKey` is also set, because AES-GCM already detects
+   * changes.
    */
   signingKey?: string | Buffer
   /**
-   * Allows unprotected legacy payloads to be read even when protection is
-   * configured. This should only be enabled during controlled migrations.
+   * Allows reading unprotected legacy payloads when a key is set. Enable it only
+   * during a migration.
    */
   allowLegacyPlaintext?: boolean
 }
 
 /**
- * Encrypts and/or signs byte payloads to protect cache data at rest.
+ * Encrypts or signs cached payloads.
  *
- * - When only `encryptionKey` is set: payloads are encrypted with AES-256-GCM
- *   (which also provides authenticated encryption / integrity).
- * - When only `signingKey` is set: payloads are signed with HMAC-SHA256.
- * - When both are set: `encryptionKey` takes precedence (GCM auth tag
- *   covers integrity).
- * - When neither is set: payloads pass through unchanged.
+ * - With `encryptionKey`, it encrypts with AES-256-GCM, which also detects
+ *   changes. This applies even if `signingKey` is set.
+ * - With only `signingKey`, it signs with HMAC-SHA256.
+ * - With neither, payloads pass through unchanged.
  *
- * The binary format uses a short magic header so that readers can distinguish
- * protected from legacy plaintext payloads without external metadata:
+ * A short header marks protected payloads, so readers can tell them from legacy
+ * plaintext. The parts, in order:
  *
- * - Encrypted: `LCP1:` (5 bytes) ‖ IV (12) ‖ authTag (16) ‖ ciphertext
- * - Signed:    `LCS1:` (4 bytes) ‖ HMAC (32) ‖ plaintext
+ * - Encrypted: `LCP1:` (5 bytes), IV (12), auth tag (16), ciphertext
+ * - Signed: `LCS1:` (5 bytes), HMAC (32), plaintext
  */
 export class PayloadProtection {
   private readonly encryptionKey: Buffer | undefined
@@ -89,11 +85,10 @@ export class PayloadProtection {
   /**
    * Removes the protection layer from a payload.
    *
-   * - Protected payloads are decrypted/verified using the configured keys.
-   * - Legacy unprotected payloads pass through unchanged when **no** protection
-   *   is configured.
-   * - If protection **is** configured but the payload is not protected, the
-   *   payload is rejected unless `allowLegacyPlaintext` is explicitly enabled.
+   * - It decrypts or verifies protected payloads with the configured keys.
+   * - Without a key, unprotected payloads pass through unchanged.
+   * - With a key, it rejects unprotected payloads unless `allowLegacyPlaintext`
+   *   is enabled.
    */
   unprotect(payload: Buffer): Buffer {
     if (this.startsWith(payload, MAGIC_ENCRYPTED)) {
@@ -118,8 +113,6 @@ export class PayloadProtection {
 
     return payload
   }
-
-  // ── Encryption (AES-256-GCM) ──────────────────────────────────────────
 
   private encrypt(plaintext: Buffer, key: Buffer): Buffer {
     const iv = randomBytes(IV_LENGTH)
@@ -148,8 +141,6 @@ export class PayloadProtection {
     }
   }
 
-  // ── Signing (HMAC-SHA256) ─────────────────────────────────────────────
-
   private sign(payload: Buffer, key: Buffer): Buffer {
     const hmac = createHmac('sha256', key).update(payload).digest()
     return Buffer.concat([MAGIC_SIGNED, hmac, payload])
@@ -170,8 +161,6 @@ export class PayloadProtection {
     return data
   }
 
-  // ── Helpers ────────────────────────────────────────────────────────────
-
   private startsWith(buffer: Buffer, prefix: Buffer): boolean {
     if (buffer.length < prefix.length) {
       return false
@@ -181,9 +170,8 @@ export class PayloadProtection {
 }
 
 /**
- * Error thrown when payload protection operations (encrypt/decrypt/sign/verify) fail.
- * Extending `Error` rather than throwing plain strings ensures callers can use
- * `instanceof` checks to distinguish protection errors from other failures.
+ * Thrown when a payload cannot be decrypted or verified, or when it should be
+ * protected but is not.
  */
 export class PayloadProtectionError extends Error {
   constructor(message: string) {

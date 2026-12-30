@@ -26,10 +26,9 @@ interface TrpcCacheMiddlewareOptions<TInput, TContext> extends CacheGetOptions {
 /**
  * Creates a tRPC middleware that caches successful procedure results.
  *
- * A `keyResolver` is required: procedure output can depend on authenticated
- * request context, so the key must include every input and context attribute
- * that affects the result. Implicit path+input keys do not distinguish
- * authenticated callers and would leak one user's data to another.
+ * `keyResolver` is required. Its key must include every input and context
+ * attribute that affects the result. A key made only from the path and input
+ * would serve one user’s data to another.
  */
 export function createTrpcCacheMiddleware<TInput = unknown, TResult = unknown, TContext = unknown>(
   cache: CacheStack,
